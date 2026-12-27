@@ -1,0 +1,18 @@
+[package]
+name = "emerald"
+version = "0.1.0"
+edition = "2024"
+description = "A local, block-based Markdown notebook"
+
+[dependencies]
+eframe = { version = "0.33.3", default-features = false, features = ["default_fonts", "glow", "accesskit"] }
+rfd = "0.15"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+tempfile = "3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+dirs = "6"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+
+[profile.release]
+strip = true

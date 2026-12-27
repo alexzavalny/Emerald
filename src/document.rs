@@ -1,0 +1,390 @@
+use std::{
+    ops::Range,
+    time::{Duration, Instant},
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Text,
+    Heading(usize),
+    Bullet,
+    Number,
+    Task(bool),
+    Quote,
+    Code,
+    Divider,
+    Image,
+}
+
+pub const TYPES: &[(&str, &str, &str)] = &[
+    ("Text", "", "T"),
+    ("Heading 1", "# ", "H1"),
+    ("Heading 2", "## ", "H2"),
+    ("Heading 3", "### ", "H3"),
+    ("To-do list", "- [ ] ", "☑"),
+    ("Image", "![", "image"),
+    ("Bulleted list", "- ", "•"),
+    ("Numbered list", "1. ", "1."),
+    ("Quote", "> ", "“"),
+    ("Code block", "```", "<>"),
+    ("Divider", "---", "—"),
+];
+
+#[derive(Default, Debug, Clone, PartialEq, Eq)]
+pub struct Block {
+    pub prefix: String,
+    pub text: String,
+}
+
+impl Block {
+    pub fn parse(line: &str) -> Self {
+        let s = line.trim_start_matches([' ', '\t']);
+        let n = if ["- [ ] ", "- [x] ", "- [X] ", "* [ ] ", "* [x] ", "* [X] "]
+            .iter()
+            .any(|p| s.starts_with(p))
+        {
+            6
+        } else if ["- ", "* ", "+ ", "> "].iter().any(|p| s.starts_with(p)) {
+            2
+        } else if (1..=6).contains(&s.bytes().take_while(|&b| b == b'#').count())
+            && s.trim_start_matches('#').starts_with(' ')
+        {
+            s.len() - s.trim_start_matches('#').len() + 1
+        } else if let Some((num, _)) = s.split_once(". ")
+            && !num.is_empty()
+            && num.bytes().all(|b| b.is_ascii_digit())
+        {
+            num.len() + 2
+        } else {
+            0
+        };
+        let (prefix, text) = line.split_at(line.len() - s.len() + n);
+        Self {
+            prefix: prefix.into(),
+            text: text.into(),
+        }
+    }
+    pub fn indent(&self) -> &str {
+        &self.prefix[..self.prefix.len() - self.prefix.trim_start().len()]
+    }
+    pub fn kind(&self) -> Kind {
+        let p = self.prefix.trim_start();
+        if p.starts_with('#') {
+            Kind::Heading(p.len() - 1)
+        } else if p.contains('[') {
+            Kind::Task(!p.contains("[ ]"))
+        } else if p.starts_with('>') {
+            Kind::Quote
+        } else if p.ends_with(". ") {
+            Kind::Number
+        } else if !p.is_empty() {
+            Kind::Bullet
+        } else if self.text.starts_with("```") {
+            Kind::Code
+        } else if self.text == "---" {
+            Kind::Divider
+        } else if self.image().is_some() {
+            Kind::Image
+        } else {
+            Kind::Text
+        }
+    }
+    pub fn image(&self) -> Option<&str> {
+        self.text
+            .strip_prefix("![")?
+            .strip_suffix(')')?
+            .split_once("](")
+            .map(|p| p.1)
+    }
+    pub fn reference(&self) -> Option<(&str, &str)> {
+        let (body, id) = self.text.rsplit_once(" ^")?;
+        (!id.is_empty() && id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-'))
+            .then_some((body, id))
+    }
+    pub fn label(&self) -> &str {
+        self.reference().map_or(&self.text, |(body, _)| body)
+    }
+    pub fn convert(&mut self, marker: &str) {
+        let indent = self.indent().to_owned();
+        if self.kind() == Kind::Code
+            && let Some((_, body)) = self.text.split_once('\n')
+        {
+            self.text = body.strip_suffix("\n```").unwrap_or(body).to_owned();
+        } else if self.kind() == Kind::Divider {
+            self.text.clear();
+        }
+        self.prefix = indent;
+        match marker {
+            "---" if self.text.is_empty() => self.text = "---".into(),
+            "---" => {}
+            "```" => self.text = format!("```\n{}\n```", self.text),
+            _ => self.prefix.push_str(marker),
+        }
+    }
+    pub fn autocomplete(&mut self) -> usize {
+        if self.kind() == Kind::Bullet
+            && (self.text == "[ ] " || self.text == "[x] " || self.text == "[X] ")
+        {
+            self.prefix.push_str(&std::mem::take(&mut self.text));
+            return 4;
+        }
+        if self.prefix.trim().is_empty() {
+            if self.text == "[] " || self.text == "[ ] " {
+                let n = self.text.len();
+                self.convert("- [ ] ");
+                self.text.clear();
+                return n;
+            }
+            let parsed = Self::parse(&self.text);
+            if !parsed.prefix.trim().is_empty() {
+                let n = parsed.prefix.chars().count();
+                self.prefix.push_str(&parsed.prefix);
+                self.text = parsed.text;
+                return n;
+            }
+        }
+        0
+    }
+    pub fn toggle(&mut self) {
+        let new = if self.kind() == Kind::Task(true) {
+            "[ ]"
+        } else {
+            "[x]"
+        };
+        let start = self.prefix.find('[').unwrap();
+        self.prefix.replace_range(start..start + 3, new);
+    }
+    fn next_prefix(&self) -> String {
+        match self.kind() {
+            Kind::Task(_) => format!("{}- [ ] ", self.indent()),
+            Kind::Bullet | Kind::Quote => self.prefix.clone(),
+            Kind::Number => {
+                let n = self
+                    .prefix
+                    .trim()
+                    .trim_end_matches('.')
+                    .parse::<u64>()
+                    .unwrap_or(0);
+                format!("{}{}. ", self.indent(), n.saturating_add(1))
+            }
+            _ => self.indent().into(),
+        }
+    }
+}
+
+pub fn parse(input: &str) -> Vec<Block> {
+    let mut blocks = Vec::new();
+    let mut lines = input.split('\n');
+    while let Some(line) = lines.next() {
+        let mut b = Block::parse(line);
+        if b.kind() == Kind::Code {
+            for next in lines.by_ref() {
+                b.text.push('\n');
+                b.text.push_str(next);
+                if next.trim() == "```" {
+                    break;
+                }
+            }
+        }
+        blocks.push(b);
+    }
+    blocks
+}
+
+pub fn byte(s: &str, char_pos: usize) -> usize {
+    s.char_indices().nth(char_pos).map_or(s.len(), |(n, _)| n)
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Caret(pub usize, pub usize);
+
+struct Change {
+    range: Range<usize>,
+    blocks: Vec<Block>,
+    cursor: Caret,
+}
+
+pub struct Document {
+    pub blocks: Vec<Block>,
+    crlf: bool,
+    undo: Vec<Change>,
+    redo: Vec<Change>,
+    typing: Option<(usize, Instant)>,
+}
+
+impl Document {
+    pub fn anchor(&self, fragment: &str) -> Option<usize> {
+        if let Some(id) = fragment.strip_prefix('^') {
+            self.blocks
+                .iter()
+                .position(|b| b.reference().is_some_and(|(_, key)| key == id))
+        } else {
+            let heading = fragment.replace("%20", " ").to_lowercase();
+            self.blocks.iter().position(|b| {
+                matches!(b.kind(), Kind::Heading(_)) && b.label().to_lowercase() == heading
+            })
+        }
+    }
+
+    pub fn reference_block(&mut self, i: usize) -> String {
+        let mut b = self.blocks[i].clone();
+        if let Some((_, id)) = b.reference() {
+            return id.to_owned();
+        }
+        let mut n = chrono::Utc::now().timestamp_micros() as u32;
+        while self.anchor(&format!("^{n:08x}")).is_some() {
+            n = n.wrapping_add(1);
+        }
+        let id = format!("{n:08x}");
+        b.text.push_str(&format!(" ^{id}"));
+        self.change(i..i + 1, vec![b], Caret(i, 0));
+        id
+    }
+    pub fn new(s: &str) -> Self {
+        let crlf = s.contains("\r\n") && s.matches('\n').count() == s.matches("\r\n").count();
+        let blocks = if crlf {
+            parse(&s.replace("\r\n", "\n"))
+        } else {
+            parse(s)
+        };
+        Self {
+            blocks,
+            crlf,
+            undo: vec![],
+            redo: vec![],
+            typing: None,
+        }
+    }
+    pub fn markdown(&self) -> String {
+        let mut s = String::new();
+        for (i, b) in self.blocks.iter().enumerate() {
+            if i > 0 {
+                s.push('\n')
+            }
+            s.push_str(&b.prefix);
+            s.push_str(&b.text);
+        }
+        if self.crlf {
+            s.replace('\n', "\r\n")
+        } else {
+            s
+        }
+    }
+    fn apply(&mut self, change: Change, cursor: Caret) -> Change {
+        let start = change.range.start;
+        let range = start..start + change.blocks.len();
+        let blocks = self.blocks.splice(change.range, change.blocks).collect();
+        Change {
+            range,
+            blocks,
+            cursor,
+        }
+    }
+    pub fn undo(&mut self, redo: bool, cursor: Caret) -> Option<Caret> {
+        self.typing = None;
+        let change = (if redo { &mut self.redo } else { &mut self.undo }).pop()?;
+        let pos = change.cursor;
+        let reverse = self.apply(change, cursor);
+        (if redo { &mut self.undo } else { &mut self.redo }).push(reverse);
+        Some(pos)
+    }
+    pub fn change(&mut self, range: Range<usize>, blocks: Vec<Block>, cursor: Caret) {
+        self.typing = None;
+        let prev = self.apply(
+            Change {
+                range,
+                blocks,
+                cursor,
+            },
+            cursor,
+        );
+        self.redo.clear();
+        if self.undo.len() >= 256 {
+            self.undo.remove(0);
+        }
+        self.undo.push(prev);
+    }
+    pub fn edit(&mut self, i: usize, block: Block, pos: usize) {
+        if self
+            .typing
+            .is_some_and(|(last, t)| i == last && t.elapsed() < Duration::from_millis(650))
+        {
+            self.blocks[i] = block;
+        } else {
+            self.change(i..i + 1, vec![block], Caret(i, pos));
+        }
+        self.typing = Some((i, Instant::now()));
+    }
+    pub fn split(&mut self, i: usize, selected: Range<usize>) -> Caret {
+        let mut b = self.blocks[i].clone();
+        let cursor = Caret(i, selected.start);
+        let right = b.text.split_off(byte(&b.text, selected.end));
+        b.text.truncate(byte(&b.text, selected.start));
+        if b.text.is_empty() && right.is_empty() && !b.prefix.is_empty() {
+            self.change(i..i + 1, vec![Block::default()], cursor);
+            return Caret(i, 0);
+        }
+        let next = Block {
+            prefix: b.next_prefix(),
+            text: right,
+        };
+        self.change(i..i + 1, vec![b, next], cursor);
+        Caret(i + 1, 0)
+    }
+    pub fn merge(&mut self, i: usize) -> Caret {
+        let mut b = self.blocks[i - 1].clone();
+        let pos = b.text.chars().count();
+        if b.text.is_empty() && b.prefix.is_empty() {
+            b = self.blocks[i].clone();
+        } else {
+            b.text.push_str(&self.blocks[i].text);
+        }
+        self.change(i - 1..i + 1, vec![b], Caret(i, 0));
+        Caret(i - 1, pos)
+    }
+    pub fn move_to(&mut self, i: usize, to: usize) {
+        if i == to {
+            return;
+        }
+        let range = i.min(to)..i.max(to) + 1;
+        let mut items = self.blocks[range.clone()].to_vec();
+        if i < to {
+            items.rotate_left(1)
+        } else {
+            items.rotate_right(1)
+        }
+        self.change(range, items, Caret(i, 0))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn exact_roundtrip() {
+        for s in [
+            "",
+            "one\n\n  - [X] text\n> abc  \n  ",
+            "## C\r\n\r\n1. title\r\n",
+            "```rs\n# foo\n\n```\n---\n",
+            "## Привет 📝\n- [[foo]]\n\n",
+            "a\r\nb\n",
+        ] {
+            assert_eq!(Document::new(s).markdown(), s);
+        }
+    }
+    #[test]
+    fn unicode_history() {
+        let mut d = Document::new("- [x] Зима☃️\n- last");
+        d.split(0, 4..4);
+        assert_eq!(d.markdown(), "- [x] Зима\n- [ ] ☃️\n- last");
+        d.move_to(1, 2);
+        assert_eq!(d.markdown(), "- [x] Зима\n- last\n- [ ] ☃️");
+        d.undo(false, Caret(1, 0));
+        d.undo(false, Caret(1, 0));
+        assert_eq!(d.markdown(), "- [x] Зима☃️\n- last");
+        d.undo(true, Caret(0, 4));
+        d.merge(1);
+        assert_eq!(d.markdown(), "- [x] Зима☃️\n- last");
+    }
+}

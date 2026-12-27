@@ -1,0 +1,1083 @@
+use super::*;
+use crate::document::Kind;
+
+fn section(ui: &mut Ui, label: &str) -> Rect {
+    let r = slot(ui, 31.);
+    text(
+        ui.painter(),
+        r.left_center() + vec2(10., 0.),
+        label,
+        bold(13.),
+        MUTED,
+    );
+    r
+}
+fn child(ui: &mut Ui, key: &str, r: Rect) -> Ui {
+    let mut area = ui.new_child(
+        UiBuilder::new()
+            .id_salt(key)
+            .max_rect(r)
+            .layout(Layout::top_down(Align::Min)),
+    );
+    area.set_clip_rect(r);
+    area
+}
+fn drag(ui: &mut Ui, r: Rect) {
+    let res = ui.interact(r, ui.id().with("drag"), Sense::drag());
+    if res.drag_started() {
+        ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
+    }
+}
+fn button(ui: &mut Ui, r: Rect, label: &str, color: Color32) -> bool {
+    let res = click(ui, r, label);
+    ui.painter().rect_filled(
+        r,
+        7.,
+        if res.hovered() {
+            color.gamma_multiply(0.87)
+        } else {
+            color
+        },
+    );
+    ui.painter().text(
+        r.center(),
+        Align2::CENTER_CENTER,
+        label,
+        bold(16.),
+        if color == HOVER { TEXT } else { SIDE },
+    );
+    res.clicked()
+}
+
+impl App {
+    pub fn shell(&mut self, ctx: &Context) {
+        CentralPanel::default()
+            .frame(Frame::new().fill(BG))
+            .show(ctx, |ui| {
+                let mut r = ui.max_rect();
+                let show_left = !self.prefs.hide_left;
+                if show_left {
+                    let left = r.with_max_x(r.left() + if r.width() > 1100. { 242. } else { 216. });
+                    ui.painter().rect_filled(left, 0., SIDE);
+                    self.sidebar(&mut child(ui, "sidebar", left));
+                    line(ui.painter(), left.right_top(), left.right_bottom(), LINE);
+                    r.min.x = left.right() + 1.;
+                }
+                let top = r.with_max_y(r.top() + 50.);
+                self.toolbar(&mut child(ui, "bar", top), show_left);
+                line(ui.painter(), top.left_bottom(), top.right_bottom(), LINE);
+                r.min.y = top.bottom() + 1.;
+                if !self.error.is_empty() && self.dialog.is_none() {
+                    let bar = r.with_max_y(r.top() + 38.);
+                    ui.painter().rect_filled(bar, 0., rgb(0x392327));
+                    let right = bar.right_center();
+                    let end = if self.failed {
+                        right.x - 193.
+                    } else {
+                        right.x - 45.
+                    };
+                    text(
+                        &ui.painter().with_clip_rect(bar.with_max_x(end)),
+                        bar.left_center() + vec2(14., 0.),
+                        &self.error,
+                        font(15.),
+                        RED,
+                    );
+                    if self.failed {
+                        if button(
+                            ui,
+                            Rect::from_center_size(right - vec2(132., 0.), vec2(101., 28.)),
+                            "Save copy",
+                            MINT,
+                        ) {
+                            self.prompt(Dialog::Copy, "");
+                        }
+                        if button(
+                            ui,
+                            Rect::from_center_size(right - vec2(41., 0.), vec2(72., 28.)),
+                            "Reload",
+                            HOVER,
+                        ) {
+                            self.prompt(Dialog::Reload, "");
+                        }
+                    } else if tool(ui, right - vec2(20., 0.), "close", "Dismiss", MUTED).clicked() {
+                        self.error.clear();
+                    }
+                    r.min.y += 38.;
+                }
+                if self.prefs.current.is_empty() || self.idx.notes.is_empty() {
+                    let center = r.center();
+                    Image::new(&self.logo).paint_at(
+                        ui,
+                        Rect::from_center_size(center - vec2(0., 74.), Vec2::splat(76.)),
+                    );
+                    ui.painter().text(
+                        center - vec2(0., 16.),
+                        Align2::CENTER_CENTER,
+                        if self.scan.is_some() {
+                            "Opening vault…"
+                        } else {
+                            "Your vault is empty"
+                        },
+                        bold(26.),
+                        TEXT,
+                    );
+                    if self.scan.is_none()
+                        && button(
+                            ui,
+                            Rect::from_center_size(center + vec2(0., 38.), vec2(148., 39.)),
+                            "New note",
+                            MINT,
+                        )
+                    {
+                        self.prompt(Dialog::New, "")
+                    }
+                    return;
+                }
+                let status = r.with_min_y(r.bottom() - 31.);
+                r.max.y -= 32.;
+                self.status(&mut child(ui, "status", status));
+                if self.graph {
+                    let mut g = child(ui, "graph", r);
+                    if let Some(path) = self.graph_view.draw(&mut g, r, true) {
+                        self.open(&path, true);
+                    }
+                    return;
+                }
+                if !self.prefs.hide_right && r.width() >= 750. {
+                    let side =
+                        r.with_min_x(r.right() - if r.width() >= 1000. { 254. } else { 224. });
+                    ui.painter().rect_filled(side, 0., rgb(0x15181d));
+                    self.inspector(&mut child(ui, "inspector", side));
+                    line(ui.painter(), side.left_top(), side.left_bottom(), LINE);
+                    r.max.x = side.min.x - 1.;
+                }
+                if self.editor.jump.is_some() && self.editor.source.is_some() {
+                    self.editor.toggle_source();
+                }
+                let mut edit = child(ui, "note", r);
+                if let Some(a) =
+                    self.editor
+                        .show(&mut edit, &self.prefs.root, &self.prefs.current, &self.idx)
+                {
+                    match a {
+                        Action::Link(s) => self.follow(ctx, s),
+                        Action::Rename => self.prompt(Dialog::Rename, ""),
+                        Action::PickImage(range) => {
+                            if let Some(file) = rfd::FileDialog::new()
+                                .set_title("Choose an image")
+                                .add_filter("Images", &["png", "jpg", "jpeg", "webp"])
+                                .pick_file()
+                                && let Err(e) = self.editor.insert_image(
+                                    ctx,
+                                    &self.prefs.root,
+                                    &self.prefs.current,
+                                    range,
+                                    &file,
+                                )
+                            {
+                                self.error = format!("Couldn’t add image. {e}");
+                            }
+                        }
+                    }
+                }
+            });
+        if let Some(d) = self.dialog {
+            self.modal(ctx, d);
+        }
+    }
+
+    fn sidebar(&mut self, ui: &mut Ui) {
+        let r = ui.max_rect();
+        let top = slot(ui, 41.);
+        drag(ui, top);
+        if tool(
+            ui,
+            top.right_center() - vec2(26., 0.),
+            "side",
+            "Hide sidebar",
+            MUTED,
+        )
+        .clicked()
+        {
+            self.prefs.hide_left = true;
+        }
+        let brand = slot(ui, 49.);
+        Image::new(&self.logo).paint_at(
+            ui,
+            Rect::from_center_size(brand.left_center() + vec2(32., -2.), Vec2::splat(44.)),
+        );
+        text(
+            ui.painter(),
+            brand.left_center() + vec2(55., -2.),
+            "Emerald",
+            bold(24.),
+            TEXT,
+        );
+        let mut content = r.shrink2(vec2(12., 0.));
+        content.min.y = brand.bottom() + 10.;
+        content.max.y -= 55.;
+        let mut body = child(ui, "list", content);
+        let new = slot(&mut body, 38.);
+        let res = click(&mut body, new, "New note");
+        body.painter()
+            .rect_filled(new, 8., if res.hovered() { rgb(0x7be9be) } else { MINT });
+        icon(
+            body.painter(),
+            new.left_center() + vec2(20., 0.),
+            19.,
+            SIDE,
+            "plus",
+        );
+        text(
+            body.painter(),
+            new.left_center() + vec2(38., 0.),
+            "New note",
+            bold(16.),
+            SIDE,
+        );
+        body.painter().text(
+            new.right_center() - vec2(12., 0.),
+            Align2::RIGHT_CENTER,
+            "⌘ N",
+            font(14.),
+            rgb(0x285846),
+        );
+        if res.clicked() {
+            self.prompt(Dialog::New, "");
+        }
+        body.add_space(11.);
+        if row(&mut body, "search", "Search", "⌘ K", false).clicked() {
+            self.prompt(Dialog::Search, "");
+        }
+        if row(&mut body, "calendar", "Daily note", "⌘ T", false).clicked() {
+            self.daily(ui.ctx());
+        }
+        if row(&mut body, "graph", "Graph view", "⌘ G", self.graph).clicked() {
+            self.toggle_graph();
+        }
+        body.add_space(13.);
+        rule(&mut body, 6.);
+        body.add_space(12.);
+        ScrollArea::vertical()
+            .id_salt("notes")
+            .auto_shrink([false, false])
+            .show(&mut body, |ui| {
+                let mut navigate = None;
+                if self
+                    .prefs
+                    .favorites
+                    .iter()
+                    .any(|p| self.idx.notes.contains_key(p))
+                {
+                    section(ui, "FAVORITES");
+                    for key in &self.prefs.favorites {
+                        if self.idx.notes.contains_key(key)
+                            && row(ui, "file", title(key), "", false).clicked()
+                        {
+                            navigate = Some(key.clone());
+                        }
+                    }
+                    ui.add_space(14.);
+                }
+                let head = section(ui, "FILES");
+                if tool(
+                    ui,
+                    head.right_center() - vec2(17., 0.),
+                    "newfolder",
+                    "New folder",
+                    MUTED,
+                )
+                .clicked()
+                {
+                    self.prompt(Dialog::Folder, "");
+                }
+                if tool(
+                    ui,
+                    head.right_center() - vec2(47., 0.),
+                    "refresh",
+                    "Refresh files  ⌘ R",
+                    MUTED,
+                )
+                .clicked()
+                    && self.save()
+                {
+                    self.refresh(ui.ctx());
+                }
+                let mut toggle = None;
+                let mut new_in = None;
+                for (path, is_dir) in &self.tree {
+                    let r = slot(ui, 33.);
+                    if !ui.is_rect_visible(r) {
+                        continue;
+                    }
+                    let name = if *is_dir {
+                        path.rsplit('/').next().unwrap()
+                    } else {
+                        title(path)
+                    };
+                    let indent = path.matches('/').count() as f32 * 17.;
+                    let pos = r.left_center() + vec2(indent, 0.);
+                    let selected = !self.graph && self.prefs.current == *path;
+                    let res = click(ui, r, path);
+                    let p = ui.painter();
+                    if selected || res.hovered() {
+                        p.rect_filled(
+                            r.shrink2(vec2(0., 1.)),
+                            6.,
+                            if selected { ACTIVE } else { HOVER },
+                        );
+                    }
+                    let color = if selected {
+                        MINT
+                    } else if res.hovered() {
+                        TEXT
+                    } else {
+                        BODY
+                    };
+                    if *is_dir {
+                        icon(
+                            p,
+                            pos + vec2(12., 0.),
+                            13.,
+                            MUTED,
+                            if self.prefs.collapsed.contains(path) {
+                                "right"
+                            } else {
+                                "down"
+                            },
+                        );
+                        icon(p, pos + vec2(32., -1.), 17., MUTED, "folder");
+                    } else {
+                        icon(
+                            p,
+                            pos + vec2(18., 0.),
+                            16.,
+                            if selected { MINT } else { DIM },
+                            "file",
+                        );
+                    }
+                    let off = if *is_dir { 49. } else { 36. };
+                    let add = *is_dir && ui.rect_contains_pointer(r);
+                    let label = r.with_max_x(r.right() - if add { 32. } else { 2. });
+                    let galley = text(
+                        &p.with_clip_rect(label),
+                        pos + vec2(off, 0.),
+                        name,
+                        font(15.7),
+                        color,
+                    );
+                    if add
+                        && tool(
+                            ui,
+                            r.right_center() - vec2(16., 0.),
+                            "plus",
+                            "New note here",
+                            MUTED,
+                        )
+                        .clicked()
+                    {
+                        new_in = Some(format!("{path}/"));
+                    }
+                    if res.clicked() {
+                        if *is_dir {
+                            toggle = Some(path.clone());
+                        } else {
+                            navigate = Some(path.clone());
+                        }
+                    }
+                    if galley.right() > r.right() {
+                        res.on_hover_text(name);
+                    }
+                }
+                if let Some(dir) = toggle {
+                    if !self.prefs.collapsed.remove(&dir) {
+                        self.prefs.collapsed.insert(dir);
+                    }
+                    self.rebuild();
+                }
+                if let Some(name) = navigate {
+                    self.open(&name, true);
+                }
+                if let Some(prefix) = new_in {
+                    self.prompt(Dialog::New, &prefix);
+                }
+            });
+        let footer = r.with_min_y(r.bottom() - 54.);
+        line(ui.painter(), footer.left_top(), footer.right_top(), LINE);
+        let switch = footer.with_max_x(footer.right() - 48.).shrink(7.);
+        let res = click(ui, switch, "Open a vault folder");
+        if res.hovered() {
+            ui.painter().rect_filled(switch, 6., HOVER);
+        }
+        icon(
+            ui.painter(),
+            switch.left_center() + vec2(20., 0.),
+            20.,
+            MUTED,
+            "vault",
+        );
+        let label = self
+            .prefs
+            .root
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy();
+        let name = if self.prefs.root == default_root() {
+            "Personal vault"
+        } else {
+            &label
+        };
+        text(
+            &ui.painter()
+                .with_clip_rect(switch.with_max_x(switch.right() - 27.)),
+            switch.left_center() + vec2(38., 0.),
+            name,
+            font(15.5),
+            BODY,
+        );
+        icon(
+            ui.painter(),
+            switch.right_center() - vec2(13., 0.),
+            13.,
+            MUTED,
+            "down",
+        );
+        Popup::from_toggle_button_response(&res)
+            .frame(popup())
+            .show(|ui| {
+                ui.set_width(222.);
+                if row(ui, "folder", "Open folder…", "⌘ O", false).clicked() {
+                    self.pick(ui.ctx());
+                }
+                if row(ui, "refresh", "Refresh vault", "⌘ R", false).clicked() && self.save() {
+                    self.refresh(ui.ctx());
+                }
+                if row(ui, "vault", "Show in Finder", "", false).clicked() {
+                    self.reveal(false);
+                }
+            });
+        if tool(
+            ui,
+            footer.right_center() - vec2(27., 0.),
+            "help",
+            "Keyboard shortcuts",
+            MUTED,
+        )
+        .clicked()
+        {
+            self.prompt(Dialog::Help, "");
+        }
+    }
+
+    fn reveal(&mut self, note: bool) {
+        let mut cmd = std::process::Command::new("open");
+        if note {
+            cmd.arg("-R").arg(self.prefs.root.join(&self.prefs.current));
+        } else {
+            cmd.arg(&self.prefs.root);
+        }
+        if let Err(e) = cmd.spawn() {
+            self.error = e.to_string();
+        }
+    }
+
+    fn toolbar(&mut self, ui: &mut Ui, show_left: bool) {
+        let r = ui.max_rect();
+        drag(ui, r);
+        let mut l = r.left_center() + vec2(26., 0.);
+        if !show_left {
+            l.x += 77.;
+            if tool(ui, l, "side", "Show sidebar", MUTED).clicked() {
+                self.prefs.hide_left = false;
+            }
+            l.x += 37.;
+        }
+        let right = r.right_center() - vec2(26., 0.);
+        if tool(
+            ui,
+            l,
+            "back",
+            "Back  ⌘ [",
+            if self.back.is_empty() && !self.graph {
+                DIM
+            } else {
+                BODY
+            },
+        )
+        .clicked()
+        {
+            self.history(false);
+        }
+        if tool(
+            ui,
+            l + vec2(33., 0.),
+            "next",
+            "Forward  ⌘ ]",
+            if self.forward.is_empty() { DIM } else { BODY },
+        )
+        .clicked()
+        {
+            self.history(true);
+        }
+        l.x += 62.;
+        line(ui.painter(), l - vec2(0., 9.), l + vec2(0., 9.), LINE);
+        l.x += 19.;
+        let name = &self.prefs.current;
+        let dir = folder(name);
+        let p = ui.painter().with_clip_rect(r.with_max_x(right.x - 143.));
+        if self.graph {
+            icon(&p, l + vec2(7., 0.), 18., MINT, "graph");
+            text(&p, l + vec2(26., 0.), "Graph view", font(16.), BODY);
+            if tool(ui, right, "close", "Close graph", BODY).clicked() {
+                self.toggle_graph();
+            }
+            return;
+        }
+        if name.is_empty() {
+            return;
+        }
+        let a = text(
+            &p,
+            l,
+            if dir.is_empty() { "Files" } else { dir },
+            font(15.),
+            MUTED,
+        );
+        icon(&p, a.right_center() + vec2(15., 0.), 11., DIM, "right");
+        text(
+            &p,
+            a.right_center() + vec2(30., 0.),
+            title(name),
+            font(15.),
+            BODY,
+        );
+        let fav = self.prefs.favorites.contains(name);
+        if tool(
+            ui,
+            right - vec2(118., 0.),
+            if fav { "fav" } else { "star" },
+            "Toggle favorite  ⌘ D",
+            if fav { GOLD } else { MUTED },
+        )
+        .clicked()
+        {
+            self.favorite();
+        }
+        if tool(
+            ui,
+            right - vec2(81., 0.),
+            "code",
+            "Toggle Markdown source  ⌘ /",
+            if self.editor.source.is_some() {
+                MINT
+            } else {
+                MUTED
+            },
+        )
+        .clicked()
+        {
+            self.editor.toggle_source();
+        }
+        let menu = tool(ui, right - vec2(44., 0.), "more", "Note actions", BODY);
+        Popup::from_toggle_button_response(&menu)
+            .frame(popup())
+            .show(|ui| {
+                ui.set_width(223.);
+                if row(ui, "edit", "Rename or move", "", false).clicked() {
+                    self.prompt(Dialog::Rename, "");
+                }
+                if row(ui, "copy", "Save a copy", "", false).clicked() {
+                    self.prompt(Dialog::Copy, "");
+                }
+                if row(ui, "link", "Copy note link", "", false).clicked() {
+                    ui.ctx()
+                        .copy_text(format!("[[{}]]", self.idx.link_name(&self.prefs.current)));
+                }
+                if row(ui, "folder", "Show in Finder", "", false).clicked() {
+                    self.reveal(true);
+                }
+                rule(ui, 6.);
+                if row(ui, "trash", "Move to trash", "", false).clicked() {
+                    self.prompt(Dialog::Delete, "");
+                }
+            });
+        if tool(
+            ui,
+            right,
+            "panels",
+            "Toggle note details",
+            if self.prefs.hide_right { DIM } else { BODY },
+        )
+        .clicked()
+        {
+            self.prefs.hide_right = !self.prefs.hide_right;
+            if !self.prefs.hide_right && r.width() < 750. {
+                self.prefs.hide_left = true;
+            }
+        }
+    }
+
+    fn status(&self, ui: &mut Ui) {
+        let r = ui.max_rect();
+        line(ui.painter(), r.left_top(), r.right_top(), LINE);
+        let l = r.left_center() + vec2(20., 0.);
+        let state = if self.failed {
+            "Unsaved"
+        } else if self.dirty.is_some() {
+            "Saving…"
+        } else {
+            "Saved"
+        };
+        icon(
+            ui.painter(),
+            l + vec2(6., 0.),
+            15.,
+            if self.failed { RED } else { MINT },
+            if self.dirty.is_some() {
+                "more"
+            } else {
+                "check"
+            },
+        );
+        text(ui.painter(), l + vec2(20., 0.), state, font(13.5), MUTED);
+        let info = if self.graph {
+            format!(
+                "{} notes     •     Scroll to zoom, drag to pan",
+                self.idx.notes.len()
+            )
+        } else if self.editor.source.is_some() {
+            format!("{} words      ·      Markdown source", self.words)
+        } else {
+            format!(
+                "{} blocks      ·      {} words      ·      Markdown",
+                self.editor.doc.blocks.len(),
+                self.words
+            )
+        };
+        ui.painter().text(
+            r.right_center() - vec2(20., 0.),
+            Align2::RIGHT_CENTER,
+            info,
+            font(13.5),
+            MUTED,
+        );
+    }
+
+    fn inspector(&mut self, ui: &mut Ui) {
+        let r = ui.max_rect().shrink2(vec2(19., 0.));
+        let header = |ui: &mut Ui, s: &str, symbol: &str| {
+            let r = slot(ui, 32.);
+            icon(
+                ui.painter(),
+                r.left_center() + vec2(9., 0.),
+                17.,
+                MUTED,
+                symbol,
+            );
+            text(
+                ui.painter(),
+                r.left_center() + vec2(28., 0.),
+                s,
+                bold(16.5),
+                TEXT,
+            );
+            r
+        };
+        let mut area = child(ui, "details", r);
+        ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(&mut area, |ui| {
+                ui.add_space(17.);
+                let head = header(ui, "Local graph", "graph");
+                let expand = tool(
+                    ui,
+                    head.right_center() - vec2(10., 0.),
+                    "expand",
+                    "Open graph",
+                    MUTED,
+                )
+                .clicked();
+                ui.add_space(10.);
+                let graph = slot(ui, 154.);
+                let link = self.graph_view.draw(ui, graph, false);
+                if expand || link.as_deref() == Some("") {
+                    self.toggle_graph();
+                    return;
+                }
+                if let Some(path) = link {
+                    self.open(&path, true);
+                }
+                ui.add_space(21.);
+                rule(ui, 0.);
+                ui.add_space(14.);
+                header(ui, "Outline", "outline");
+                ui.add_space(7.);
+                let mut any = false;
+                let current = self
+                    .editor
+                    .doc
+                    .blocks
+                    .iter()
+                    .take(self.editor.caret.0 + 1)
+                    .rposition(|b| matches!(b.kind(), Kind::Heading(_)));
+                for (i, b) in self.editor.doc.blocks.iter().enumerate() {
+                    if let Kind::Heading(depth) = b.kind() {
+                        let r = slot(ui, 32.);
+                        let res = click(ui, r, &b.text);
+                        let active = current.map_or(!any, |at| at == i);
+                        if res.hovered() {
+                            ui.painter().rect_filled(r, 6., HOVER);
+                        }
+                        let x = r.left() + 4.;
+                        ui.painter().line_segment(
+                            [pos2(x, r.top()), pos2(x, r.bottom())],
+                            (2., if active { MINT } else { LINE }),
+                        );
+                        text(
+                            &ui.painter_at(r),
+                            r.left_center() + vec2(18. + depth.saturating_sub(2) as f32 * 10., 0.),
+                            b.label(),
+                            font(15.),
+                            if active { MINT } else { BODY },
+                        );
+                        if res.clicked() {
+                            self.editor.jump = Some(i);
+                            self.editor.caret.0 = i;
+                        }
+                        any = true;
+                    }
+                }
+                if !any {
+                    let r = slot(ui, 29.);
+                    text(
+                        ui.painter(),
+                        r.left_center(),
+                        "No headings yet",
+                        font(15.),
+                        MUTED,
+                    );
+                }
+                ui.add_space(20.);
+                rule(ui, 0.);
+                ui.add_space(14.);
+                let head = header(ui, "Backlinks", "link");
+                let count = head.right_center() - vec2(12., 0.);
+                ui.painter()
+                    .rect_filled(Rect::from_center_size(count, vec2(24., 20.)), 5., HOVER);
+                ui.painter().text(
+                    count,
+                    Align2::CENTER_CENTER,
+                    self.backlinks.len().to_string(),
+                    font(14.),
+                    BODY,
+                );
+                ui.add_space(9.);
+                if self.backlinks.is_empty() {
+                    let r = slot(ui, 28.);
+                    text(
+                        ui.painter(),
+                        r.left_center(),
+                        "No incoming links",
+                        font(15.),
+                        MUTED,
+                    );
+                }
+                let mut target = None;
+                for (path, excerpt) in &self.backlinks {
+                    let block = document::Block::parse(excerpt);
+                    let mut inline = inline::Inline::layout(
+                        Kind::Text,
+                        block.label(),
+                        ui.available_width() - 2.,
+                    );
+                    inline.job.wrap.max_rows = 2;
+                    for s in &mut inline.job.sections {
+                        s.format.font_id = font(14.5);
+                        s.format.line_height = Some(20.);
+                        s.format.underline = Stroke::NONE;
+                        if s.format.color != MINT {
+                            s.format.color = MUTED
+                        }
+                    }
+                    let g = ui.fonts_mut(|f| f.layout_job(inline.job));
+                    let r = slot(ui, g.size().y + 40.);
+                    let res = click(ui, r, path);
+                    if res.hovered() {
+                        ui.painter().rect_filled(r, 6., HOVER);
+                    }
+                    icon(ui.painter(), r.min + vec2(9., 12.), 15., MUTED, "file");
+                    text(
+                        &ui.painter_at(r),
+                        r.min + vec2(24., 12.),
+                        title(path),
+                        bold(15.),
+                        BODY,
+                    );
+                    ui.painter().galley(r.min + vec2(0., 27.), g, MUTED);
+                    if res.clicked() {
+                        target = Some(path.clone());
+                    }
+                    ui.add_space(5.);
+                }
+                if let Some(name) = target {
+                    self.open(&name, true);
+                }
+            });
+    }
+    fn modal(&mut self, ctx: &Context, d: Dialog) {
+        use Dialog::*;
+        let (heading, ok, detail) = match d {
+            Search => ("Search vault", "Create note", ""),
+            New => (
+                "New note",
+                "Create",
+                "Use a slash to place your note in a folder.",
+            ),
+            Folder => (
+                "New folder",
+                "Create",
+                "Separate nested folders with a slash.",
+            ),
+            Rename => (
+                "Rename or move",
+                "Rename",
+                "Existing links in other files will keep their original names.",
+            ),
+            Copy => (
+                "Save a copy",
+                "Save copy",
+                "Your original file will stay in place.",
+            ),
+            Delete => (
+                "Move note to trash?",
+                "Move to trash",
+                "You can recover the file from the vault’s .trash folder.",
+            ),
+            Reload => (
+                "Discard local edits?",
+                "Reload",
+                "Reload the version on disk. Your unsaved edits will be lost.",
+            ),
+            Help => ("Keyboard shortcuts", "Done", ""),
+        };
+        let mut accept = false;
+        let mut cancel = false;
+        let result = Modal::new("dialog".into())
+            .frame(popup().inner_margin(20))
+            .show(ctx, |ui| {
+                ui.set_width(if d == Search { 525. } else { 427. });
+                let h = slot(ui, 31.);
+                text(ui.painter(), h.left_center(), heading, bold(22.), TEXT);
+                cancel = tool(
+                    ui,
+                    h.right_center() - vec2(12., 0.),
+                    "close",
+                    "Close",
+                    MUTED,
+                )
+                .clicked();
+                ui.add_space(16.);
+                if d == Help {
+                    for (title, key) in [
+                        ("New note", "⌘ N"),
+                        ("Search vault", "⌘ K"),
+                        ("Daily note", "⌘ T"),
+                        ("Graph view", "⌘ G"),
+                        ("Favorite note", "⌘ D"),
+                        ("Open a folder", "⌘ O"),
+                        ("Markdown source", "⌘ /"),
+                        ("Undo / redo", "⌘ Z  /  ⇧ ⌘ Z"),
+                        ("Move a block", "⇧ ⌘ ↑  /  ↓"),
+                        ("Block menu", "/"),
+                        ("Link a note", "[["),
+                        ("Bold / italic", "⌘ B  /  ⌘ I"),
+                    ] {
+                        let r = slot(ui, 26.);
+                        text(ui.painter(), r.left_center(), title, font(16.), BODY);
+                        ui.painter().text(
+                            r.right_center(),
+                            Align2::RIGHT_CENTER,
+                            key,
+                            bold(15.),
+                            MINT,
+                        );
+                    }
+                } else if matches!(d, Delete | Reload) {
+                    ui.label(RichText::new(&self.prefs.current).size(18.).color(TEXT));
+                } else {
+                    let id = ui.id().with("query");
+                    let previous = self.choice;
+                    if d == Search && !self.results.is_empty() {
+                        let n = self.results.len();
+                        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowDown)) {
+                            self.choice = (self.choice + 1) % n;
+                        }
+                        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowUp)) {
+                            self.choice = (self.choice + n - 1) % n;
+                        }
+                    }
+                    let field = ui.add(
+                        TextEdit::singleline(&mut self.query)
+                            .id(id)
+                            .font(font(18.))
+                            .text_color(TEXT)
+                            .hint_text(if d == Search {
+                                "Search titles, text or #tags"
+                            } else if d == Folder {
+                                "Folder name"
+                            } else {
+                                "Note name"
+                            })
+                            .margin(12)
+                            .desired_width(f32::INFINITY),
+                    );
+                    if self.first {
+                        field.request_focus();
+                        let mut state = text_edit::TextEditState::default();
+                        let len = self.query.chars().count();
+                        let start = if d == New && self.query.ends_with('/') {
+                            len
+                        } else {
+                            0
+                        };
+                        state.cursor.set_char_range(Some(text::CCursorRange::two(
+                            text::CCursor::new(start),
+                            text::CCursor::new(len),
+                        )));
+                        state.store(ctx, id);
+                    }
+                    if field.changed() {
+                        self.choice = 0;
+                        if d == Search {
+                            self.results = self.idx.search(&self.query);
+                        }
+                    }
+                    if d == Search {
+                        ui.add_space(10.);
+                        if self.results.is_empty() {
+                            ui.label("No matches. Press Enter to create a note.");
+                        }
+                        let n = self.results.len();
+                        if n > 0 {
+                            self.choice = self.choice.min(n - 1);
+                            let mut scroll = ScrollArea::vertical().max_height(322.);
+                            if field.changed() || self.first || previous != self.choice {
+                                scroll = scroll.vertical_scroll_offset(
+                                    self.choice.saturating_sub(3) as f32 * 46.,
+                                );
+                            }
+                            scroll.show_rows(ui, 46., n, |ui, range| {
+                                for j in range {
+                                    let key = &self.results[j];
+                                    let r = slot(ui, 46.);
+                                    let res = click(ui, r, key);
+                                    if res.hovered() || self.choice == j {
+                                        ui.painter().rect_filled(
+                                            r,
+                                            6.,
+                                            if self.choice == j { ACTIVE } else { HOVER },
+                                        );
+                                    }
+                                    let c = if j == self.choice { MINT } else { TEXT };
+                                    icon(
+                                        ui.painter(),
+                                        r.left_center() + vec2(18., 0.),
+                                        17.,
+                                        c,
+                                        "file",
+                                    );
+                                    text(
+                                        &ui.painter_at(r),
+                                        r.min + vec2(36., 14.),
+                                        title(key),
+                                        bold(16.),
+                                        c,
+                                    );
+                                    let q = self.query.to_lowercase();
+                                    let snippet =
+                                        if !q.is_empty() && !key.to_lowercase().contains(&q) {
+                                            self.idx.notes[key]
+                                                .text
+                                                .lines()
+                                                .find(|l| l.to_lowercase().contains(&q))
+                                                .unwrap_or(key)
+                                        } else {
+                                            key
+                                        };
+                                    text(
+                                        &ui.painter_at(r),
+                                        r.min + vec2(36., 33.),
+                                        &snippet.chars().take(125).collect::<String>(),
+                                        font(14.),
+                                        MUTED,
+                                    );
+                                    if res.clicked() {
+                                        self.choice = j;
+                                        accept = true
+                                    }
+                                }
+                            });
+                        }
+                    }
+                }
+                if !detail.is_empty() {
+                    ui.add_space(12.);
+                    ui.label(RichText::new(detail).color(MUTED).size(15.));
+                }
+                if !self.error.is_empty() {
+                    ui.add_space(10.);
+                    ui.colored_label(RED, &self.error);
+                }
+                ui.add_space(16.);
+                if d == Search && !self.results.is_empty() {
+                    let r = slot(ui, 20.);
+                    text(
+                        ui.painter(),
+                        r.left_center(),
+                        &format!("{} notes", self.results.len()),
+                        font(14.),
+                        MUTED,
+                    );
+                    ui.painter().text(
+                        r.right_center(),
+                        Align2::RIGHT_CENTER,
+                        "↑ ↓ Navigate       Enter Open       Esc Close",
+                        font(14.),
+                        MUTED,
+                    );
+                } else {
+                    let r = slot(ui, 35.);
+                    accept |= button(
+                        ui,
+                        r.with_min_x(r.right() - 137.),
+                        ok,
+                        if matches!(d, Delete | Reload) {
+                            RED
+                        } else {
+                            MINT
+                        },
+                    );
+                    if d != Help {
+                        cancel |= button(
+                            ui,
+                            r.with_min_x(r.right() - 237.).with_max_x(r.right() - 147.),
+                            "Cancel",
+                            HOVER,
+                        );
+                    }
+                }
+            });
+        if !self.first && ctx.input(|i| i.key_pressed(Key::Enter)) {
+            accept = true;
+        }
+        self.first = false;
+        if cancel || result.should_close() || (accept && self.submit(ctx)) {
+            self.dialog = None;
+            if !self.failed {
+                self.error.clear();
+            }
+            ctx.request_repaint();
+        }
+    }
+}

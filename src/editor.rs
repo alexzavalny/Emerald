@@ -1,0 +1,983 @@
+use crate::{
+    document::*,
+    inline::{Inline, typography},
+    style::*,
+    vault::{self, Index},
+};
+use eframe::egui::{
+    text::{CCursor, CCursorRange},
+    text_edit::TextEditState,
+    *,
+};
+use std::{
+    collections::HashMap,
+    fs::File,
+    io::{self, Read},
+    ops::Range,
+    path::Path,
+};
+
+pub enum Action {
+    Link(String),
+    Rename,
+    PickImage(Range<usize>),
+}
+type Suggestion = (String, String, String);
+pub struct Editor {
+    pub doc: Document,
+    pub source: Option<String>,
+    pub changed: bool,
+    pub jump: Option<usize>,
+    pub caret: Caret,
+    focus: Option<Caret>,
+    active: Option<usize>,
+    pending: Vec<Event>,
+    heights: Vec<f32>,
+    width: f32,
+    images: HashMap<String, Option<TextureHandle>>,
+    action: Option<Action>,
+    dragging: Option<usize>,
+    choice: usize,
+    dismissed: bool,
+    serial: u64,
+}
+
+fn select(ctx: &Context, id: Id, range: Range<usize>) {
+    ctx.memory_mut(|m| m.request_focus(id));
+    let mut state = TextEditState::load(ctx, id).unwrap_or_default();
+    state.cursor.set_char_range(Some(CCursorRange::two(
+        CCursor::new(range.start),
+        CCursor::new(range.end),
+    )));
+    state.store(ctx, id);
+}
+
+fn key(ui: &Ui, m: Modifiers, k: Key) -> bool {
+    ui.input_mut(|input| {
+        if m == Modifiers::NONE && k != Key::Enter && (input.modifiers.shift || input.modifiers.alt)
+        {
+            return false;
+        }
+        input.consume_key(m, k)
+    })
+}
+
+fn read_image(ctx: &Context, path: &Path) -> io::Result<(Vec<u8>, &'static str, TextureHandle)> {
+    const LIMIT: u64 = 96 * 1024 * 1024;
+    if !path.is_file() {
+        return Err(io::Error::other("Choose a local image file."));
+    }
+    let mut bytes = Vec::new();
+    File::open(path)?.take(LIMIT + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > LIMIT {
+        return Err(io::Error::other("Choose an image under 96 MiB."));
+    }
+    let mut reader = image::ImageReader::new(io::Cursor::new(&bytes)).with_guessed_format()?;
+    let ext = match reader.format() {
+        Some(image::ImageFormat::Png) => "png",
+        Some(image::ImageFormat::Jpeg) => "jpg",
+        Some(image::ImageFormat::WebP) => "webp",
+        _ => return Err(io::Error::other("Choose a PNG, JPEG or WebP image.")),
+    };
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(LIMIT);
+    reader.limits(limits);
+    let mut image = reader.decode().map_err(io::Error::other)?;
+    if image.width() > 2000 || image.height() > 2000 {
+        image = image.thumbnail(2000, 2000)
+    }
+    let rgba = image.into_rgba8();
+    let data = ColorImage::from_rgba_unmultiplied(
+        [rgba.width() as usize, rgba.height() as usize],
+        rgba.as_raw(),
+    );
+    Ok((
+        bytes,
+        ext,
+        ctx.load_texture(path.to_string_lossy(), data, TextureOptions::LINEAR),
+    ))
+}
+
+impl Editor {
+    pub fn new(body: &str) -> Self {
+        Self {
+            doc: Document::new(body),
+            source: None,
+            changed: false,
+            jump: None,
+            caret: Caret(0, 0),
+            focus: body.is_empty().then_some(Caret(0, 0)),
+            active: None,
+            pending: vec![],
+            heights: vec![],
+            width: 0.,
+            images: HashMap::new(),
+            action: None,
+            dragging: None,
+            choice: 0,
+            dismissed: false,
+            serial: 0,
+        }
+    }
+    pub fn markdown(&self) -> String {
+        self.source.clone().unwrap_or_else(|| self.doc.markdown())
+    }
+    pub fn toggle_source(&mut self) {
+        if let Some(src) = self.source.take() {
+            if self.doc.markdown() != src {
+                self.doc = Document::new(&src);
+                self.heights.clear();
+            }
+        } else {
+            self.source = Some(self.doc.markdown());
+        }
+        self.active = None;
+        self.focus = None;
+        self.caret = Caret(0, 0);
+        self.serial += 1;
+    }
+    fn focus(&mut self, pos: Caret) {
+        let i = pos.0.min(self.doc.blocks.len() - 1);
+        self.caret = Caret(i, pos.1.min(self.doc.blocks[i].text.chars().count()));
+        self.focus = Some(self.caret);
+        self.active = None;
+        self.dismissed = false;
+        self.choice = 0;
+    }
+    fn modified(&mut self, pos: Caret) {
+        self.changed = true;
+        self.focus(pos);
+    }
+    pub fn undo(&mut self, redo: bool) {
+        if let Some(pos) = self.doc.undo(redo, self.caret) {
+            self.modified(pos)
+        }
+    }
+    fn convert(&mut self, i: usize, marker: &str, slash: bool) {
+        if marker == "![" {
+            let b = &self.doc.blocks[i];
+            let replace = slash || b.text.is_empty() || b.kind() == Kind::Image;
+            self.action = Some(Action::PickImage(if replace {
+                i..i + 1
+            } else {
+                i + 1..i + 1
+            }));
+            self.dismissed = true;
+            return;
+        }
+        let mut b = self.doc.blocks[i].clone();
+        if slash {
+            b.text.clear();
+        }
+        if marker == "---" && !b.text.is_empty() {
+            self.doc
+                .change(i + 1..i + 1, vec![Block::parse("---")], self.caret);
+            self.changed = true;
+            return;
+        }
+        b.convert(marker);
+        let cursor = if marker == "```" {
+            4
+        } else {
+            b.text.chars().count()
+        };
+        let mut items = vec![b];
+        if marker == "---" {
+            items.push(Block::default());
+        }
+        self.doc.change(i..i + 1, items, self.caret);
+        self.modified(if marker == "---" {
+            Caret(i + 1, 0)
+        } else {
+            Caret(i, cursor)
+        });
+    }
+
+    pub fn insert_image(
+        &mut self,
+        ctx: &Context,
+        root: &Path,
+        note: &str,
+        range: Range<usize>,
+        file: &Path,
+    ) -> io::Result<()> {
+        let (bytes, ext, texture) = read_image(ctx, file)?;
+        let stem = file.file_stem().and_then(|s| s.to_str()).unwrap_or("Image");
+        let markdown = vault::store_image(root, note, stem, ext, &bytes)?;
+        let mut block = Block::parse(&markdown);
+        let i = range.start;
+        if !range.is_empty() {
+            block.prefix = self.doc.blocks[i].indent().to_owned();
+        }
+        self.images
+            .insert(block.image().unwrap().into(), Some(texture));
+        self.doc.change(range, vec![block], self.caret);
+        self.active = None;
+        self.focus = None;
+        self.caret = Caret(i, 0);
+        self.changed = true;
+        self.jump = Some(i);
+        ctx.request_repaint();
+        Ok(())
+    }
+
+    fn suggestions(&self, idx: &Index, i: usize) -> Option<(usize, Vec<Suggestion>)> {
+        if self.dismissed {
+            return None;
+        }
+        let b = &self.doc.blocks[i];
+        if b.kind() == Kind::Code {
+            return None;
+        }
+        let before = &b.text[..byte(&b.text, self.caret.1)];
+        if let Some(query) = before.strip_prefix('/')
+            && before == b.text
+        {
+            let q = query.to_lowercase();
+            let items = TYPES
+                .iter()
+                .filter(|(label, _, _)| label.to_lowercase().contains(&q))
+                .map(|(label, prefix, icon)| {
+                    (label.to_string(), prefix.to_string(), icon.to_string())
+                })
+                .collect();
+            Some((0, items))
+        } else if let Some((head, query)) = before.rsplit_once("[[")
+            && !query.contains([']', '|'])
+        {
+            let q = query.to_lowercase();
+            let items = idx
+                .notes
+                .keys()
+                .filter(|p| p.to_lowercase().contains(&q))
+                .take(8)
+                .map(|p| {
+                    (
+                        idx.link_name(p).to_owned(),
+                        idx.link_name(p).to_owned(),
+                        String::new(),
+                    )
+                })
+                .collect();
+            Some((head.len() + 2, items))
+        } else {
+            None
+        }
+    }
+
+    fn suggest(&mut self, ui: &mut Ui, idx: &Index, i: usize, anchor: Pos2) -> bool {
+        let Some((start, items)) = self.suggestions(idx, i) else {
+            return false;
+        };
+        if items.is_empty() {
+            return false;
+        }
+        let n = items.len();
+        self.choice = self.choice.min(n - 1);
+        if key(ui, Modifiers::NONE, Key::ArrowDown) {
+            self.choice = (self.choice + 1) % n
+        }
+        if key(ui, Modifiers::NONE, Key::ArrowUp) {
+            self.choice = (self.choice + n - 1) % n
+        }
+        if key(ui, Modifiers::NONE, Key::Escape) {
+            self.dismissed = true;
+            return false;
+        }
+        let mut accept = key(ui, Modifiers::NONE, Key::Enter) || key(ui, Modifiers::NONE, Key::Tab);
+        let screen = ui.ctx().content_rect();
+        let height = (32. * n as f32 + 14.).min(screen.height() - 12.);
+        let y = if anchor.y + height > screen.bottom() {
+            (anchor.y - height - 31.).max(5.)
+        } else {
+            anchor.y
+        };
+        Area::new("suggest".into())
+            .order(Order::Foreground)
+            .fixed_pos(pos2(anchor.x, y))
+            .show(ui.ctx(), |ui| {
+                popup().show(ui, |ui| {
+                    ui.set_width(228.);
+                    for (j, (label, _, symbol)) in items.iter().enumerate() {
+                        let r = slot(ui, 32.);
+                        let res = click(ui, r, label);
+                        if res.hovered() && ui.input(|s| s.pointer.is_moving()) {
+                            self.choice = j;
+                        }
+                        if self.choice == j {
+                            ui.painter().rect_filled(r, 5., ACTIVE);
+                        }
+                        if symbol == "image" {
+                            icon(
+                                ui.painter(),
+                                r.left_center() + vec2(19., 0.),
+                                18.,
+                                MINT,
+                                "image",
+                            );
+                        } else if start == 0 {
+                            ui.painter().text(
+                                r.left_center() + vec2(19., 0.),
+                                Align2::CENTER_CENTER,
+                                symbol,
+                                bold(14.),
+                                MINT,
+                            );
+                        } else {
+                            icon(
+                                ui.painter(),
+                                r.left_center() + vec2(18., 0.),
+                                16.,
+                                MINT,
+                                "file",
+                            )
+                        }
+                        text(
+                            ui.painter(),
+                            r.left_center() + vec2(39., 0.),
+                            label,
+                            font(16.),
+                            BODY,
+                        );
+                        if res.clicked() {
+                            self.choice = j;
+                            accept = true;
+                        }
+                    }
+                });
+            });
+        if accept {
+            let value = &items[self.choice].1;
+            if start == 0 {
+                self.convert(i, value, true)
+            } else {
+                let mut b = self.doc.blocks[i].clone();
+                let mut end = byte(&b.text, self.caret.1);
+                if b.text[end..].starts_with("]]") {
+                    end += 2
+                }
+                let pos = b.text[..start].chars().count() + value.chars().count() + 2;
+                b.text.replace_range(start..end, &format!("{value}]]"));
+                self.doc.change(i..i + 1, vec![b], self.caret);
+                self.modified(Caret(i, pos));
+            }
+        }
+        accept
+    }
+
+    fn keyboard(&mut self, ui: &Ui, i: usize, sel: Range<usize>, galley: &Galley) -> bool {
+        let b = &self.doc.blocks[i];
+        let len = b.text.chars().count();
+        let n = self.doc.blocks.len();
+        let pos = sel.start;
+        let row = galley.layout_from_cursor(CCursor::new(pos)).row;
+        let up = key(ui, Modifiers::COMMAND | Modifiers::SHIFT, Key::ArrowUp);
+        let down = key(ui, Modifiers::COMMAND | Modifiers::SHIFT, Key::ArrowDown);
+        if up || down {
+            let to = if up {
+                i.saturating_sub(1)
+            } else {
+                (i + 1).min(n - 1)
+            };
+            self.doc.move_to(i, to);
+            self.modified(Caret(to, pos));
+        } else if b.kind() == Kind::Code && key(ui, Modifiers::COMMAND, Key::Enter) {
+            self.doc
+                .change(i + 1..i + 1, vec![Block::default()], self.caret);
+            self.modified(Caret(i + 1, 0));
+        } else if b.kind() != Kind::Code && key(ui, Modifiers::NONE, Key::Enter) {
+            let cursor = self.doc.split(i, sel);
+            self.modified(cursor);
+        } else if sel.is_empty() && pos == 0 && key(ui, Modifiers::NONE, Key::Backspace) {
+            if !b.prefix.is_empty() {
+                let mut b = b.clone();
+                b.prefix.clear();
+                self.doc.change(i..i + 1, vec![b], self.caret);
+                self.modified(Caret(i, 0));
+            } else if i > 0 {
+                let cursor = self.doc.merge(i);
+                self.modified(cursor);
+            }
+        } else if sel.is_empty() && pos == len && i + 1 < n && key(ui, Modifiers::NONE, Key::Delete)
+        {
+            let cursor = self.doc.merge(i + 1);
+            self.modified(cursor);
+        } else if b.kind() != Kind::Code && ui.input(|k| k.key_pressed(Key::Tab)) {
+            let mut b = b.clone();
+            if key(ui, Modifiers::SHIFT, Key::Tab) {
+                let n = b.indent().bytes().take(2).count();
+                b.prefix.drain(..n);
+            } else if key(ui, Modifiers::NONE, Key::Tab) {
+                b.prefix.insert_str(0, "  ");
+            }
+            self.doc.change(i..i + 1, vec![b], self.caret);
+            self.modified(Caret(i, pos));
+        } else if sel.is_empty()
+            && i > 0
+            && ((row == 0 && key(ui, Modifiers::NONE, Key::ArrowUp))
+                || (pos == 0 && key(ui, Modifiers::NONE, Key::ArrowLeft)))
+        {
+            self.focus(Caret(i - 1, self.doc.blocks[i - 1].text.chars().count()));
+        } else if sel.is_empty()
+            && i + 1 < n
+            && ((row + 1 >= galley.rows.len() && key(ui, Modifiers::NONE, Key::ArrowDown))
+                || (pos == len && key(ui, Modifiers::NONE, Key::ArrowRight)))
+        {
+            self.focus(Caret(i + 1, 0));
+        } else {
+            for (k, marker) in [(Key::B, "**"), (Key::I, "*")] {
+                if key(ui, Modifiers::COMMAND, k) {
+                    let mut b = b.clone();
+                    b.text.insert_str(byte(&b.text, sel.end), marker);
+                    b.text.insert_str(byte(&b.text, pos), marker);
+                    self.doc.change(i..i + 1, vec![b], self.caret);
+                    self.modified(Caret(
+                        i,
+                        sel.end + marker.len() + if sel.is_empty() { 0 } else { marker.len() },
+                    ));
+                    return true;
+                }
+            }
+            return false;
+        }
+        true
+    }
+
+    fn edit(&mut self, ui: &mut Ui, i: usize, idx: &Index, focused: bool) {
+        let id = ui.make_persistent_id(("input", self.serial, i));
+        let ctx = ui.ctx().clone();
+        if focused {
+            select(&ctx, id, self.caret.1..self.caret.1);
+        }
+        let mut b = self.doc.blocks[i].clone();
+        let kind = b.kind();
+        let (f, _, height) = typography(kind);
+        let style = TextFormat {
+            font_id: f.clone(),
+            color: TEXT,
+            line_height: Some(height),
+            ..Default::default()
+        };
+        let mut layouter = |ui: &Ui, buf: &dyn TextBuffer, width: f32| {
+            let mut job = text::LayoutJob::default();
+            job.wrap.max_width = width;
+            job.append(buf.as_str(), 0., style.clone());
+            ui.fonts_mut(|f| f.layout_job(job))
+        };
+        let state = TextEditState::load(&ctx, id).unwrap_or_default();
+        let sel = state
+            .cursor
+            .char_range()
+            .map_or(self.caret.1..self.caret.1, |r| r.as_sorted_char_range());
+        let w = ui.available_width();
+        let mut done = false;
+        if ctx.memory(|m| m.has_focus(id)) {
+            // TextEdit and block commands must see batched keystrokes in order.
+            ui.input_mut(|input| {
+                if !self.pending.is_empty() {
+                    self.pending.append(&mut input.events);
+                    std::mem::swap(&mut self.pending, &mut input.events);
+                }
+                let mut text = false;
+                let mut command = false;
+                for (j, event) in input.events.iter().enumerate() {
+                    match event {
+                        Event::Text(_) | Event::Paste(_) | Event::Cut => {
+                            if !command {
+                                text = true;
+                                continue;
+                            }
+                        }
+                        Event::Key {
+                            pressed: true,
+                            key:
+                                Key::Enter
+                                | Key::Tab
+                                | Key::Backspace
+                                | Key::Delete
+                                | Key::ArrowUp
+                                | Key::ArrowDown
+                                | Key::ArrowLeft
+                                | Key::ArrowRight,
+                            ..
+                        } => {
+                            if !text && !command {
+                                command = true;
+                                continue;
+                            }
+                        }
+                        _ => continue,
+                    }
+                    self.pending = input.events.split_off(j);
+                    break;
+                }
+            });
+            if !self.pending.is_empty() {
+                ctx.request_repaint();
+            }
+            let g = layouter(ui, &b.text, w);
+            let anchor = ui.cursor().min
+                + g.pos_from_cursor(CCursor::new(self.caret.1))
+                    .left_bottom()
+                    .to_vec2()
+                + vec2(0., 3.);
+            done = self.suggest(ui, idx, i, anchor) || self.keyboard(ui, i, sel.clone(), &g);
+        }
+        if done {
+            ui.add_space(height);
+            ctx.request_discard("Block keyboard action");
+            return;
+        }
+        let mut edit = TextEdit::multiline(&mut b.text)
+            .id(id)
+            .font(f)
+            .layouter(&mut layouter)
+            .hint_text("Type / for blocks, [[ to link a note…")
+            .frame(false)
+            .margin(0)
+            .desired_rows(1)
+            .desired_width(f32::INFINITY)
+            .lock_focus(true);
+        if kind != Kind::Code {
+            edit = edit.return_key(None);
+        }
+        let out = edit.show(ui);
+        if !out.response.has_focus() {
+            self.active = None;
+        }
+        if focused {
+            out.response.scroll_to_me(None);
+        }
+        if let Some(cursor) = out.cursor_range {
+            self.caret = Caret(i, cursor.primary.index);
+        }
+        if out.response.changed() {
+            self.choice = 0;
+            self.dismissed = false;
+            if kind != Kind::Code && b.text.contains('\n') {
+                let mut pieces = parse(&b.text.replace("\r\n", "\n"));
+                pieces[0].prefix.insert_str(0, &b.prefix);
+                let end = pieces.last().unwrap().text.chars().count();
+                let len = pieces.len();
+                self.doc.change(i..i + 1, pieces, Caret(i, sel.start));
+                self.modified(Caret(i + len - 1, end));
+            } else {
+                let consumed = b.autocomplete();
+                self.doc.edit(i, b, sel.start);
+                self.changed = true;
+                if consumed > 0 {
+                    self.focus(Caret(i, self.caret.1.saturating_sub(consumed)))
+                }
+            }
+            ctx.request_repaint();
+        }
+    }
+    fn image_block(&mut self, ui: &mut Ui, i: usize, root: &Path, path: &str) {
+        let url = self.doc.blocks[i].image().unwrap();
+        let texture = self.images.entry(url.into()).or_insert_with(|| {
+            let note = vault::checked(root, path).ok()?;
+            let file = vault::checked(note.parent()?, &url.replace("%20", " ")).ok()?;
+            read_image(ui.ctx(), &file)
+                .ok()
+                .map(|(_, _, texture)| texture)
+        });
+        let r = if let Some(texture) = texture {
+            let size = texture.size_vec2();
+            let scale = (ui.available_width() / size.x).min(360. / size.y);
+            let r = ui.allocate_space(size * scale).1;
+            Image::new(&*texture).corner_radius(10).paint_at(ui, r);
+            r
+        } else {
+            let r = slot(ui, 44.);
+            ui.painter().rect_filled(r, 7., SURFACE);
+            icon(
+                ui.painter(),
+                r.left_center() + vec2(20., 0.),
+                19.,
+                MUTED,
+                "image",
+            );
+            text(
+                ui.painter(),
+                r.left_center() + vec2(40., 0.),
+                "Image unavailable · Edit link",
+                font(15.),
+                BODY,
+            );
+            r
+        };
+        if click(ui, r, "Edit image link").clicked() {
+            self.focus(Caret(i, 2));
+        }
+    }
+
+    fn preview(&mut self, ui: &mut Ui, i: usize) -> Option<Action> {
+        let b = &self.doc.blocks[i];
+        let kind = b.kind();
+        if kind == Kind::Divider {
+            let r = slot(ui, 22.);
+            line(ui.painter(), r.left_center(), r.right_center(), LINE);
+            if click(ui, r, "Edit divider").clicked() {
+                self.focus(Caret(i, 3))
+            }
+            return None;
+        }
+        let mut inline = Inline::layout(kind, b.label(), ui.available_width());
+        let galley = ui.fonts_mut(|f| f.layout_job(std::mem::take(&mut inline.job)));
+        let r = slot(
+            ui,
+            galley
+                .size()
+                .y
+                .max(if b.text.is_empty() { 18. } else { 26. }),
+        );
+        let res = ui.interact(r, ui.id().with("preview"), Sense::click_and_drag());
+        res.widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, &b.text));
+        if b.text.is_empty() && (res.hovered() || self.doc.blocks.len() == 1) {
+            text(
+                ui.painter(),
+                r.left_center(),
+                "Type / for blocks, [[ to link a note…",
+                font(17.),
+                DIM,
+            );
+        }
+        if let Some(mouse) = res.hover_pos().or(res.interact_pointer_pos()) {
+            let cursor = galley.cursor_from_pos(mouse - r.min);
+            let (char_pos, link) = inline.hit(cursor.index);
+            let link = link.filter(|_| mouse.x < r.min.x + galley.size().x + 2.);
+            ui.ctx().set_cursor_icon(if link.is_some() {
+                CursorIcon::PointingHand
+            } else {
+                CursorIcon::Text
+            });
+            if res.clicked() || res.drag_started() {
+                if let Some(link) = link {
+                    return Some(Action::Link(link.to_owned()));
+                }
+                self.focus(Caret(i, char_pos));
+            }
+        }
+        ui.painter().galley(r.min, galley, BODY);
+        None
+    }
+
+    fn handle(&mut self, ui: &mut Ui, i: usize, r: Rect, link_name: &str) {
+        let over = ui.rect_contains_pointer(r.expand2(vec2(0., 2.)));
+        let mid = pos2(r.left() + 29., r.top() + 13.);
+        let plus = Rect::from_center_size(mid - vec2(19., 0.), vec2(18., 23.));
+        let grip = Rect::from_center_size(mid, vec2(19., 25.));
+        let res = ui
+            .interact(grip, ui.id().with(("handle", i)), Sense::click_and_drag())
+            .on_hover_cursor(CursorIcon::Grab);
+        let add = click(ui, plus, "Insert block below");
+        let open = Popup::is_id_open(ui.ctx(), Popup::default_response_id(&res));
+        if over || open || self.dragging == Some(i) || self.active == Some(i) {
+            if res.hovered() {
+                ui.painter().rect_filled(grip, 4., HOVER);
+            }
+            if add.hovered() {
+                ui.painter().rect_filled(plus, 4., HOVER);
+            }
+            icon(ui.painter(), mid, 18., MUTED, "handle");
+            icon(ui.painter(), plus.center(), 15., MUTED, "plus");
+        }
+        if add.clicked() {
+            self.doc
+                .change(i + 1..i + 1, vec![Block::default()], self.caret);
+            self.modified(Caret(i + 1, 0));
+        }
+        if res.drag_started() {
+            self.dragging = Some(i);
+        }
+        Popup::from_toggle_button_response(&res)
+            .frame(popup())
+            .width(202.)
+            .show(|ui| {
+                ui.set_width(192.);
+                for &(label, marker, symbol) in TYPES {
+                    let image = symbol == "image";
+                    let label = if image && self.doc.blocks[i].kind() == Kind::Image {
+                        "Replace image…"
+                    } else {
+                        label
+                    };
+                    if row(ui, if image { "image" } else { "" }, label, "", false).clicked() {
+                        self.convert(i, marker, false);
+                    }
+                }
+                rule(ui, 8.);
+                let b = &self.doc.blocks[i];
+                if !b.text.is_empty()
+                    && !matches!(b.kind(), Kind::Image | Kind::Code | Kind::Divider)
+                    && row(ui, "link", "Copy block link", "", false).clicked()
+                {
+                    let id = self.doc.reference_block(i);
+                    ui.ctx().copy_text(format!("[[{link_name}#^{id}]]"));
+                    self.changed = true;
+                }
+                if row(ui, "copy", "Duplicate block", "", false).clicked() {
+                    let mut copy = self.doc.blocks[i].clone();
+                    copy.text.truncate(copy.label().len());
+                    self.doc.change(i + 1..i + 1, vec![copy], self.caret);
+                    self.modified(Caret(i + 1, 0));
+                }
+                if row(ui, "trash", "Delete block", "", false).clicked() {
+                    let v = if self.doc.blocks.len() == 1 {
+                        vec![Block::default()]
+                    } else {
+                        vec![]
+                    };
+                    self.doc.change(i..i + 1, v, self.caret);
+                    self.modified(Caret(i.min(self.doc.blocks.len() - 1), 0));
+                }
+            });
+    }
+
+    fn title(&self, ui: &mut Ui, path: &str) -> bool {
+        let galley = ui.painter().layout(
+            vault::title(path).into(),
+            bold(37.),
+            TEXT,
+            ui.available_width(),
+        );
+        let r = slot(ui, galley.size().y.max(43.));
+        ui.painter().galley(r.min, galley, TEXT);
+        let res = click(ui, r, "Rename note").on_hover_text("Rename note");
+        ui.add_space(13.);
+        res.clicked()
+    }
+
+    pub fn show(&mut self, ui: &mut Ui, root: &Path, path: &str, idx: &Index) -> Option<Action> {
+        let width = ui.available_width();
+        let pad = ((width - 748.) / 2.).max(46.);
+        let body_width = width - pad * 2.;
+        if self.width != width {
+            self.heights.clear();
+            self.width = width;
+        }
+        let scroll = ScrollArea::vertical()
+            .id_salt(("editor", path, self.source.is_some()))
+            .auto_shrink([false, false]);
+        scroll.show(ui, |ui| {
+            ui.set_width(width);
+            let x = ui.min_rect().left() + pad;
+            let make = |ui: &Ui, left: f32| {
+                Rect::from_min_size(
+                    pos2(x + left, ui.cursor().min.y),
+                    vec2(body_width - left, 0.),
+                )
+            };
+            ui.add_space(32.);
+            if let Some(source) = &mut self.source {
+                let rect = make(ui, 0.);
+                ui.scope_builder(UiBuilder::new().max_rect(rect), |ui| {
+                    let res = ui.add(
+                        TextEdit::multiline(source)
+                            .id_salt((root, path, self.serial))
+                            .font(FontId::monospace(16.))
+                            .frame(false)
+                            .desired_rows(25)
+                            .desired_width(body_width)
+                            .lock_focus(true),
+                    );
+                    if res.changed() {
+                        self.changed = true;
+                    }
+                });
+                return;
+            }
+            let cover = self.doc.blocks[0].kind() == Kind::Image;
+            let n = self.doc.blocks.len();
+            self.heights.resize(n, 33.);
+            let mut drop_at = None;
+            let focus = if ui.memory(|m| m.top_modal_layer().is_none()) {
+                self.focus.take()
+            } else {
+                None
+            };
+            if let Some(Caret(i, _)) = focus {
+                self.active = Some(i);
+            }
+            let jump = self.jump.take();
+            for i in 0..=n {
+                if i == usize::from(cover) {
+                    if cover {
+                        ui.add_space(14.);
+                    }
+                    let rect = make(ui, 0.);
+                    if ui
+                        .scope_builder(UiBuilder::new().max_rect(rect), |ui| self.title(ui, path))
+                        .inner
+                    {
+                        self.action = Some(Action::Rename);
+                    }
+                }
+                if i == n {
+                    break;
+                }
+                let top = ui.cursor().min.y;
+                let visible = top < ui.clip_rect().max.y + 75.
+                    && top + self.heights[i] > ui.clip_rect().min.y - 75.;
+                if !visible && self.active != Some(i) && jump != Some(i) {
+                    ui.add_space(self.heights[i]);
+                    continue;
+                }
+                let b = &self.doc.blocks[i];
+                let kind = b.kind();
+                let indent = (b.indent().len() as f32 * 11.).min(body_width * 0.42);
+                let inset = match kind {
+                    Kind::Bullet | Kind::Task(_) => 27.,
+                    Kind::Number => 32.,
+                    Kind::Quote => 19.,
+                    Kind::Code => 13.,
+                    _ => 0.,
+                };
+                if matches!(kind, Kind::Heading(_)) {
+                    ui.add_space(14.)
+                }
+                if kind == Kind::Code || kind == Kind::Quote {
+                    ui.add_space(9.)
+                }
+                let rect = make(ui, indent + inset);
+                let p = pos2(x + indent, rect.top() + 13.);
+                let bg = ui.painter().add(Shape::Noop);
+                let mut toggle = false;
+                match kind {
+                    Kind::Task(checked) => {
+                        let box_rect = Rect::from_center_size(p + vec2(8.5, 0.), vec2(16.5, 16.5));
+                        let response = click(ui, box_rect.expand(3.), "Toggle task");
+                        toggle = response.clicked();
+                        let color = if checked || response.hovered() {
+                            MINT
+                        } else {
+                            DIM
+                        };
+                        ui.painter().rect(
+                            box_rect,
+                            4.,
+                            if checked { MINT } else { Color32::TRANSPARENT },
+                            Stroke::new(1.450_f32, color),
+                            StrokeKind::Inside,
+                        );
+                        if checked {
+                            icon(ui.painter(), box_rect.center(), 15., SIDE, "check");
+                        }
+                    }
+                    Kind::Bullet => {
+                        ui.painter().circle_filled(p + vec2(8., 0.), 3., MINT);
+                    }
+                    Kind::Number => {
+                        text(ui.painter(), p, b.prefix.trim(), font(17.), MINT);
+                    }
+                    _ => {}
+                }
+                let editing = self.active == Some(i);
+                let response = ui
+                    .scope_builder(
+                        UiBuilder::new().id_salt(("block", i)).max_rect(rect),
+                        |ui| {
+                            if kind == Kind::Image {
+                                self.image_block(ui, i, root, path);
+                                if !editing {
+                                    return;
+                                }
+                                ui.add_space(6.);
+                            }
+                            if editing {
+                                self.edit(ui, i, idx, focus.is_some())
+                            } else if let Some(a) = self.preview(ui, i) {
+                                self.action = Some(a);
+                            }
+                        },
+                    )
+                    .response;
+                let r = Rect::from_min_max(
+                    pos2(x - 43., rect.top()),
+                    pos2(x + body_width, response.rect.bottom()),
+                );
+                if kind == Kind::Code || kind == Kind::Quote {
+                    let panel = r.with_min_x(x + indent).expand2(vec2(0., 8.));
+                    ui.painter().set(
+                        bg,
+                        Shape::rect_filled(
+                            panel,
+                            6.,
+                            if kind == Kind::Code {
+                                SIDE
+                            } else {
+                                rgb(0x1c2a2a)
+                            },
+                        ),
+                    );
+                    if kind == Kind::Quote {
+                        ui.painter()
+                            .rect_filled(panel.with_max_x(panel.left() + 3.), 2., MINT);
+                    }
+                    ui.add_space(11.);
+                }
+                if toggle {
+                    let mut b = self.doc.blocks[i].clone();
+                    b.toggle();
+                    self.doc.change(i..i + 1, vec![b], Caret(i, 0));
+                    self.changed = true;
+                }
+                if jump == Some(i) {
+                    ui.scroll_to_rect(r, Some(Align::TOP));
+                }
+                if self.doc.blocks.len() == n {
+                    self.handle(ui, i, r, idx.link_name(path));
+                }
+                if self.doc.blocks.len() != n {
+                    ui.ctx().request_discard("Block count changed");
+                    break;
+                }
+                if let Some(from) = self.dragging
+                    && let Some(pos) = ui.input(|s| s.pointer.interact_pos())
+                {
+                    ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+                    if r.expand2(vec2(0., 9.)).contains(pos) && from != i {
+                        let after = pos.y > r.center().y;
+                        let y = if after { r.bottom() + 3. } else { r.top() - 3. };
+                        ui.painter()
+                            .line_segment([pos2(x, y), pos2(r.right(), y)], (2., MINT));
+                        drop_at = Some(i + usize::from(after) - usize::from(from < i));
+                    }
+                }
+                ui.add_space(if matches!(kind, Kind::Heading(_)) {
+                    8.
+                } else {
+                    6.
+                });
+                self.heights[i] = ui.cursor().min.y - top;
+            }
+            if ui.input(|k| k.pointer.any_released())
+                && let Some(from) = self.dragging.take()
+                && let Some(to) = drop_at
+                && from < n
+            {
+                self.doc.move_to(from, to);
+                self.modified(Caret(to, 0));
+            }
+            let space = slot(ui, ui.available_height().max(85.));
+            if ui
+                .interact(space, ui.id().with("bottom"), Sense::click())
+                .on_hover_cursor(CursorIcon::Text)
+                .clicked()
+            {
+                let last = self.doc.blocks.len() - 1;
+                if self.doc.blocks[last].text.is_empty() {
+                    self.focus(Caret(last, 0));
+                } else {
+                    self.doc
+                        .change(last + 1..last + 1, vec![Block::default()], self.caret);
+                    self.modified(Caret(last + 1, 0));
+                }
+            }
+        });
+        if self.focus.is_some() {
+            ui.ctx().request_repaint();
+        }
+        self.action.take()
+    }
+}
