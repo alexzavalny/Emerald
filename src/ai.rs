@@ -9,11 +9,17 @@ const SERVICE: &str = "com.emerald.OpenAI";
 const ACCOUNT: &str = "api-key";
 type Reply = Result<String, String>;
 
-fn read_key() -> Result<Option<Vec<u8>>, String> {
+fn keychain_error(action: &str, e: security_framework::base::Error) -> String {
+    format!("Couldn’t {action} the key in Keychain ({}). {e}", e.code())
+}
+
+fn read_key() -> Result<Option<String>, String> {
     match get_generic_password(SERVICE, ACCOUNT) {
-        Ok(bytes) => Ok(Some(bytes)),
+        Ok(bytes) => String::from_utf8(bytes)
+            .map(Some)
+            .map_err(|_| "Replace the API key in Settings.".into()),
         Err(e) if e.code() == -25300 => Ok(None), // errSecItemNotFound
-        Err(_) => Err("Couldn’t read the key. Check Keychain access.".into()),
+        Err(e) => Err(keychain_error("read", e)),
     }
 }
 
@@ -42,9 +48,7 @@ fn extract(body: Value) -> Reply {
     }
 }
 
-fn request(prompt: String, block: String) -> Reply {
-    let key = read_key()?.ok_or("Add an API key in Settings.")?;
-    let key = String::from_utf8(key).map_err(|_| "Replace the API key in Settings.")?;
+fn request(key: String, prompt: String, block: String) -> Reply {
     let client = reqwest::blocking::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(90))
@@ -85,7 +89,8 @@ struct Target {
 pub struct Panel {
     target: Option<Target>,
     settings: bool,
-    saved: bool,
+    // Reuse the credential only for this dialog. Workers never need Keychain access.
+    credential: Option<String>,
     key: String,
     prompt: String,
     pending: Option<mpsc::Receiver<Reply>>,
@@ -104,7 +109,7 @@ impl Panel {
         // UI tests must never prompt for access to a real credential.
         let stored = if cfg!(test) { Ok(None) } else { read_key() };
         match stored {
-            Ok(key) => panel.saved = key.is_some(),
+            Ok(key) => panel.credential = key,
             Err(e) => panel.error = e,
         }
         panel
@@ -112,7 +117,7 @@ impl Panel {
 
     pub fn generate(path: &str, index: usize, block: &Block) -> Self {
         let mut panel = Self::settings();
-        panel.settings = !panel.saved;
+        panel.settings = panel.credential.is_none();
         panel.target = Some(Target {
             path: path.into(),
             index,
@@ -127,7 +132,7 @@ impl Panel {
             TextEdit::singleline(&mut self.key)
                 .id_salt("openai_key")
                 .password(true)
-                .hint_text(if self.saved {
+                .hint_text(if self.credential.is_some() {
                     "Saved in Keychain · Paste to replace"
                 } else {
                     "sk-…"
@@ -158,26 +163,26 @@ impl Panel {
             {
                 if !key.bytes().all(|c| c.is_ascii_graphic()) {
                     self.error = "Check the key for spaces or invalid characters.".into();
-                } else if set_generic_password(SERVICE, ACCOUNT, key.as_bytes()).is_ok() {
-                    self.saved = true;
+                } else if let Err(e) = set_generic_password(SERVICE, ACCOUNT, key.as_bytes()) {
+                    self.error = keychain_error("save", e);
+                } else {
+                    self.credential = Some(key.to_owned());
                     self.key = String::new();
                     self.error.clear();
                     self.focus = true;
                     self.settings = false;
                     done = self.target.is_none();
-                } else {
-                    self.error = "Couldn’t save the key in Keychain.".into();
                 }
             }
-            if self.saved && ui.button("Remove key").clicked() {
-                if delete_generic_password(SERVICE, ACCOUNT).is_ok() {
-                    self.saved = false;
+            if self.credential.is_some() && ui.button("Remove key").clicked() {
+                if let Err(e) = delete_generic_password(SERVICE, ACCOUNT) {
+                    self.error = keychain_error("remove", e);
+                } else {
+                    self.credential = None;
                     self.error.clear();
-                } else {
-                    self.error = "Couldn’t remove the key from Keychain.".into();
                 }
             }
-            if self.saved && self.target.is_some() && ui.button("Back").clicked() {
+            if self.credential.is_some() && self.target.is_some() && ui.button("Back").clicked() {
                 self.settings = false;
                 self.key = String::new();
                 self.error.clear();
@@ -206,14 +211,23 @@ impl Panel {
             self.pending = None;
         }
         let submit = ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Enter));
-        let field = ui.add(
-            TextEdit::singleline(&mut self.prompt)
-                .id_salt("generation_prompt")
-                .hint_text("What should I write?")
-                .desired_width(f32::INFINITY)
-                .margin(10)
-                .font(font(16.)),
-        );
+        let field = Frame::new()
+            .fill(BG)
+            .stroke(Stroke::new(1.0_f32, rgb(0x414852)))
+            .corner_radius(10)
+            .inner_margin(Margin::symmetric(13, 12))
+            .show(ui, |ui| {
+                ui.add(
+                    TextEdit::singleline(&mut self.prompt)
+                        .id_salt("generation_prompt")
+                        .hint_text(RichText::new("What would you like to write?").color(MUTED))
+                        .frame(false)
+                        .margin(0)
+                        .desired_width(f32::INFINITY)
+                        .font(font(16.)),
+                )
+            })
+            .inner;
         if std::mem::take(&mut self.focus) {
             field.request_focus();
         }
@@ -235,8 +249,17 @@ impl Panel {
                         ),
                     ]
                 };
+                ui.spacing_mut().button_padding = vec2(11., 5.);
                 for (name, prompt) in options {
-                    if ui.button(name).clicked() {
+                    if ui
+                        .add(
+                            Button::new(RichText::new(name).size(13.))
+                                .corner_radius(14)
+                                .stroke(Stroke::new(1.0_f32, rgb(0x3c434c)))
+                                .min_size(vec2(0., 27.)),
+                        )
+                        .clicked()
+                    {
                         self.prompt = prompt.into();
                         self.focus = true;
                     }
@@ -247,87 +270,123 @@ impl Panel {
                 ui.label(RichText::new(&self.preview).size(16.).color(TEXT));
             });
         }
-        ui.add_space(8.);
-        ui.label(
-            RichText::new(if block.is_empty() {
-                "Only your prompt goes to OpenAI."
-            } else {
-                "Only your prompt and this block’s text go to OpenAI."
-            })
-            .color(MUTED),
-        );
+        ui.add_space(6.);
+        ui.separator();
         let mut done = false;
         ui.horizontal(|ui| {
-            if !self.preview.is_empty()
-                && primary(
-                    ui,
-                    if target.block.text.is_empty() {
-                        "Insert"
+            ui.set_height(32.);
+            if self.preview.is_empty() {
+                ui.label(
+                    RichText::new(if block.is_empty() {
+                        "Only your prompt goes to OpenAI."
                     } else {
-                        "Insert below"
-                    },
-                )
-            {
-                if path == target.path
-                    && editor.source.is_none()
-                    && editor.doc.blocks.get(target.index) == Some(&target.block)
+                        "Only your prompt and this block go to OpenAI."
+                    })
+                    .size(12.)
+                    .color(MUTED),
+                );
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if !self.preview.is_empty()
+                    && primary(
+                        ui,
+                        if target.block.text.is_empty() {
+                            "Insert"
+                        } else {
+                            "Insert below"
+                        },
+                    )
                 {
-                    editor.insert_generated(target.index, &self.preview);
-                    done = true;
-                } else {
-                    self.error =
-                        "The block changed. Copy the preview and reopen AI Generate.".into();
-                }
-            }
-            let generate = ui
-                .add_enabled_ui(!self.prompt.trim().is_empty(), |ui| {
-                    if self.preview.is_empty() {
-                        primary(ui, "Generate")
+                    if path == target.path
+                        && editor.source.is_none()
+                        && editor.doc.blocks.get(target.index) == Some(&target.block)
+                    {
+                        editor.insert_generated(target.index, &self.preview);
+                        done = true;
                     } else {
-                        ui.button("Regenerate").clicked()
+                        self.error =
+                            "The block changed. Copy the preview and reopen AI Generate.".into();
                     }
-                })
-                .inner;
-            if !self.prompt.trim().is_empty()
-                && (generate
-                    || submit
-                    || field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)))
-            {
-                self.error.clear();
-                let (tx, rx) = mpsc::channel();
-                self.pending = Some(rx);
-                let prompt = self.prompt.clone();
-                let block = block.to_owned();
-                let ctx = ui.ctx().clone();
-                std::thread::spawn(move || {
-                    let _ = tx.send(request(prompt, block));
-                    ctx.request_repaint();
-                });
-            }
-            if ui.link("Settings").clicked() {
-                self.settings = true;
-                self.focus = true;
-                self.error.clear();
-            }
+                }
+                let generate = ui
+                    .add_enabled_ui(!self.prompt.trim().is_empty(), |ui| {
+                        if self.preview.is_empty() {
+                            primary(ui, "Generate")
+                        } else {
+                            ui.add(
+                                Button::new(RichText::new("Regenerate").size(14.)).corner_radius(8),
+                            )
+                            .clicked()
+                        }
+                    })
+                    .inner;
+                if !self.prompt.trim().is_empty()
+                    && (generate
+                        || submit
+                        || field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)))
+                {
+                    self.error.clear();
+                    let Some(key) = self.credential.clone() else {
+                        self.settings = true;
+                        self.focus = true;
+                        return;
+                    };
+                    let (tx, rx) = mpsc::channel();
+                    self.pending = Some(rx);
+                    let prompt = self.prompt.clone();
+                    let block = block.to_owned();
+                    let ctx = ui.ctx().clone();
+                    std::thread::spawn(move || {
+                        let _ = tx.send(request(key, prompt, block));
+                        ctx.request_repaint();
+                    });
+                }
+            });
         });
         done
     }
 
     pub fn show(&mut self, ctx: &Context, path: &str, editor: &mut Editor) -> bool {
         let modal = Modal::new("ai".into())
-            .frame(popup().inner_margin(20))
+            .frame(popup().corner_radius(16).inner_margin(18))
             .show(ctx, |ui| {
                 ui.set_width(460.);
-                let h = slot(ui, 31.);
+                ui.spacing_mut().item_spacing = vec2(8., 10.);
+                ui.style_mut()
+                    .text_styles
+                    .insert(TextStyle::Button, font(13.));
+                let h = slot(ui, 26.);
+                icon(
+                    ui.painter(),
+                    h.left_center() + vec2(10., 0.),
+                    20.,
+                    MINT,
+                    if self.settings { "settings" } else { "spark" },
+                );
+                if !self.settings
+                    && self.pending.is_none()
+                    && tool(
+                        ui,
+                        h.right_center() - vec2(44., 0.),
+                        "settings",
+                        "AI settings",
+                        MUTED,
+                    )
+                    .clicked()
+                {
+                    self.settings = true;
+                    self.focus = true;
+                    self.error.clear();
+                }
                 text(
                     ui.painter(),
-                    h.left_center(),
+                    h.left_center() + vec2(28., 0.),
                     if self.settings {
                         "Settings"
                     } else {
-                        "AI Generate"
+                        "Generate with AI"
                     },
-                    bold(22.),
+                    bold(17.),
                     TEXT,
                 );
                 let close = tool(
@@ -338,7 +397,7 @@ impl Panel {
                     MUTED,
                 )
                 .clicked();
-                ui.add_space(12.);
+                ui.add_space(3.);
                 let done = if self.settings {
                     self.credentials(ui)
                 } else {
@@ -355,9 +414,10 @@ impl Panel {
 
 fn primary(ui: &mut Ui, label: &str) -> bool {
     ui.add(
-        Button::new(RichText::new(label).color(BG))
+        Button::new(RichText::new(label).font(bold(14.)).color(BG))
             .fill(MINT)
-            .min_size(vec2(96., 30.)),
+            .corner_radius(8)
+            .min_size(vec2(104., 32.)),
     )
     .clicked()
 }

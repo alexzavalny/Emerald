@@ -8,9 +8,12 @@ Use `Enter` to split a block, and Backspace at its start to join it to the previ
 - `/table` then Enter for a table. Tab moves across and Enter moves down. Use the arrow in a cell to insert or remove rows and columns.
 - `/image` then Enter to choose a PNG, JPEG or WebP image
 - `Tab` or `Shift Tab` to change indentation
+- `⌥ ⌘ F` or the arrow beside a heading or parent block to collapse or expand it
 ## Working with notes
 - `⌘ N` creates a note. Include a folder name and a slash to place it there.
 - `⌘ K` finds a note by name, phrase or #tag.
+- Try `hike weekend` or `weeknd` to find [[Weekend hike]]. Search accepts words in any order and small typos.
+- `Control Tab` switches tabs. Hold Shift to go back. `⌘ W` closes the current tab.
 - `⌘ /` switches between blocks and Markdown source.
 - `⌘ Z` undoes a change. Add Shift to redo.
 ## Links

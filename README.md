@@ -1,6 +1,18 @@
 # Emerald
 
-A native Rust block editor for local Markdown folders on macOS. Launch `dist/Emerald.app`. First launch creates a small example vault in `~/Documents/Emerald` if that folder does not already exist. Use **⌘ O** to open your own folder in place.
+A native Rust block editor for local Markdown folders on macOS. Launch `/Applications/Emerald.app`. First launch creates a small example vault in `~/Documents/Emerald` if that folder does not already exist. Use **⌘ O** to open your own folder in place.
+
+## Tabs
+
+Opening a note adds a tab or switches to its existing tab. Use **+** or **⌘ K** to find a note, or **⌘ N** to create one. Hover over a tab to see its path. When the strip fills up, the down arrow lists all open tabs.
+
+Click **×**, middle-click a tab, or press **⌘ W** to close it. The file stays in your folder. Emerald saves before leaving a note and keeps the tab open if saving fails. Each open note keeps its own undo history, zoom and source view while its file stays unchanged.
+
+## Search
+
+Press **⌘ K** and type the words you remember. For example, `weekend riga`, `riga weekend` and `weeknd` all find “Weekend in Riga”. Literal matches come first. Emerald then checks for all your words in any order across the note’s path and text, allowing gaps and small typos. Press **Enter** to open the result and reveal a matching block.
+
+Words of 4–7 letters allow one typo. Words of 8–32 letters allow two. Swapping adjacent letters counts as one typo. Shorter or longer terms, numbers, #tags and Markdown punctuation keep literal matching. Search runs locally.
 
 ## Writing
 
@@ -8,9 +20,21 @@ Click a paragraph to edit it. Press **Enter** to split a block, or **Backspace**
 
 Choose **Zoom in** from any block’s six-dot menu to make it the editable root. A heading includes everything up to the next heading of the same or higher rank. Other blocks include their indented descendants. Press **Enter** at the end of a text root to add content underneath it. Use the breadcrumbs to return to an earlier view or the full note. Markdown source always opens the full note.
 
+Click the **chevron** beside a heading or a block with indented children to collapse or expand it. A green right arrow marks a collapsed branch. Nested folds stay in place when you reopen the parent. Use **… → Collapse all** or **Expand all** for the current view. Arrow keys skip hidden blocks, and following a link, search result or outline entry reveals its target. Moving a collapsed block moves its children with it.
+
+Emerald remembers open tabs and folded sections in preferences for the last vault on normal launch. Folding leaves the Markdown unchanged. Opening an explicit path from the command line starts a separate temporary session.
+
 Type **/** at the start of a block for headings, tasks, tables, images, lists, quotes, code, and dividers. Type **[[** for note suggestions. Links support `[[Note]]`, `[[Note|label]]`, `[[Note#Heading]]`, and `[[Note#^id]]`. Copying a block link adds a visible Markdown anchor to the source file. Click an inactive link to open its target. Click a hashtag to search for it.
 
-Type `/image` and press **Enter** to choose a PNG, JPEG or WebP file. You can also choose **Image** from a paragraph’s six-dot menu to insert a picture below it. Click a picture to edit its Markdown beneath the preview, or choose **Replace image** from its six-dot menu. A picture in the first block becomes the cover above the title.
+Type `/image` and press **Enter** to choose a PNG, JPEG or WebP file. You can also choose **Image** from a paragraph’s six-dot menu to insert a picture below it. Pictures stay visible when clicked. Choose **Replace image** from the six-dot menu, or click an unavailable picture to replace it. Use **⌘ /** to edit the Markdown source. A picture in the first block becomes the cover above the title.
+
+## Queries and properties
+
+Hover over the note title and click **+ Property**. Enter a name and optional value, then press **Enter** to add it or **Esc** to cancel. Edit values below the title. Simple YAML fields are stored in the note itself. Enter a number, `true`, `false`, a JSON array of strings or plain text. Use **⌘ /** for nested YAML and multiline values.
+
+Click **+** beside **Queries** in the sidebar to save a table of notes. Choose a folder including subfolders, filter by name or one property, and click a header to change the sort order. **Columns** shows existing properties and lets you add a new column. Click a value to edit it, then press **Enter** to save or **Escape** to cancel. Click a note name to open it. **+ New note** creates a Markdown file in the selected folder.
+
+Each `.query` file contains JSON view settings. Right-click a query to rename it or move it to the trash. Removing a query leaves all its notes intact.
 
 ## Tables
 
@@ -33,8 +57,12 @@ Type **/ai** and press **Enter** on a new line, or choose **AI Generate** from a
 
 | Keys | Action |
 | --- | --- |
-| ⌘ N / ⇧ ⌘ N | Create note / folder. A name like `Work/Plan` creates a nested note. |
+| ⌘ N / ⇧ ⌘ N | Create note / folder. A name like `Work/Plan` creates a nested note. Right-click a folder and choose **New subfolder…** to create one inside it. |
 | ⌘ K | Search titles, paths, note text, and tags |
+| ⌘ W | Close the current tab or graph view |
+| Control Tab / Shift Control Tab | Next / previous tab |
+| ⌘ 1–9 | Select a tab by position |
+| ⌥ ⌘ F | Collapse or expand the current block |
 | ⌘ T | Open or create today's note in `Journal` |
 | ⌘ G | Toggle the graph. Click a node to open it. Scroll to zoom, drag to pan. |
 | ⌘ [ / ⌘ ] | Back / forward |
@@ -73,4 +101,4 @@ cargo clippy --locked --all-targets --release -- -D warnings
 sh scripts/bundle-macos.sh
 ```
 
-The optional path may also point to a Markdown file. Explicit paths leave the normal vault preference alone. The bundle script creates and verifies a local ad hoc signature. The build is for local use and has not been notarized.
+The optional path may also point to a Markdown file. Explicit paths leave the normal vault preference alone. Use `sh scripts/bundle-macos.sh` for every app build. It creates and signs `dist/Emerald.app`, installs it in `/Applications`, and verifies the installed signature. Restart Emerald to load the new build. Plain Cargo commands only build the Rust binary. The build is for local use and has not been notarized.

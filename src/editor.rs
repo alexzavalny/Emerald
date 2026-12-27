@@ -29,6 +29,7 @@ pub enum Action {
 type Suggestion = (String, String, String);
 pub struct Editor {
     pub doc: Document,
+    property_draft: Option<crate::properties::Draft>,
     pub source: Option<String>,
     pub changed: bool,
     pub jump: Option<usize>,
@@ -36,6 +37,7 @@ pub struct Editor {
     focus: Option<Caret>,
     active: Option<usize>,
     cell_cursor: Option<usize>,
+    typing_style: Option<(&'static str, Range<usize>)>,
     pending: Vec<Event>,
     heights: Vec<f32>,
     width: f32,
@@ -109,6 +111,7 @@ impl Editor {
     pub fn new(body: &str) -> Self {
         Self {
             doc: Document::new(body),
+            property_draft: None,
             source: None,
             changed: false,
             jump: None,
@@ -116,6 +119,7 @@ impl Editor {
             focus: body.is_empty().then_some(Caret(0, 0)),
             active: None,
             cell_cursor: None,
+            typing_style: None,
             pending: vec![],
             heights: vec![],
             width: 0.,
@@ -138,6 +142,98 @@ impl Editor {
             .map_or(0..self.doc.blocks.len(), |&i| self.doc.subtree(i))
     }
 
+    pub fn park(&mut self) {
+        self.images.clear();
+        self.dragging = None;
+        self.doc.end_typing();
+        if self.active.take().is_some() {
+            self.focus = Some(self.caret);
+        }
+    }
+
+    pub fn jump_to(&mut self, i: usize) {
+        self.jump = Some(i);
+        self.focus = None;
+        self.active = None;
+        self.caret = Caret(i, 0);
+    }
+
+    fn next_visible(&self, i: usize) -> usize {
+        if self.doc.blocks[i].folded {
+            self.doc.fold_end(i).min(self.visible_blocks().end)
+        } else {
+            i + 1
+        }
+    }
+
+    fn previous_visible(&self, i: usize) -> usize {
+        (self.visible_blocks().start..i - 1)
+            .find(|&j| self.doc.blocks[j].folded && self.doc.fold_end(j) >= i)
+            .unwrap_or(i - 1)
+    }
+
+    pub fn toggle_fold(&mut self, i: usize) {
+        if !self.visible_blocks().contains(&i) {
+            return;
+        }
+        self.set_fold(i, !self.doc.blocks[i].folded);
+    }
+
+    fn set_fold(&mut self, i: usize, folded: bool) {
+        let end = self.doc.fold_end(i);
+        if folded && end <= i + 1 {
+            return;
+        }
+        self.doc.blocks[i].folded = folded;
+        if folded && (i + 1..end).contains(&self.caret.0) {
+            self.active = None;
+            self.focus = None;
+            self.caret = Caret(i, 0);
+        }
+        self.dragging = None;
+        self.doc.end_typing();
+    }
+
+    pub fn fold_all(&mut self, fold: bool) {
+        for i in self.visible_blocks() {
+            if self.doc.blocks[i].folded != fold {
+                self.set_fold(i, fold);
+            }
+        }
+    }
+
+    fn move_block(&mut self, from: usize, destination: usize, pos: usize) {
+        let end = self.next_visible(from);
+        if (from..=end).contains(&destination) {
+            return;
+        }
+        let to = if destination > from {
+            destination - (end - from)
+        } else {
+            destination
+        };
+        self.doc.move_range(from..end, to);
+        self.modified(Caret(to, pos));
+    }
+
+    fn move_by_key(&mut self, i: usize, up: bool, pos: usize) {
+        let range = self.visible_blocks();
+        if self.zoom.last() == Some(&i) {
+            return;
+        }
+        if up && i > range.start {
+            let prev = self.previous_visible(i);
+            if self.zoom.last() != Some(&prev) {
+                self.move_block(i, prev, pos);
+            }
+        } else if !up {
+            let next = self.next_visible(i);
+            if next < range.end {
+                self.move_block(i, self.next_visible(next), pos);
+            }
+        }
+    }
+
     fn set_depth(&mut self, depth: usize) {
         self.zoom.truncate(depth);
         self.active = None;
@@ -151,6 +247,7 @@ impl Editor {
 
     pub fn zoom_in(&mut self, i: usize) {
         if self.zoom.last() != Some(&i) && self.visible_blocks().contains(&i) {
+            self.doc.blocks[i].folded = false;
             self.zoom.push(i);
             self.set_depth(self.zoom.len());
         }
@@ -205,7 +302,9 @@ impl Editor {
         self.zoom.clear();
         if let Some(src) = self.source.take() {
             if self.doc.markdown() != src {
+                let folds = self.doc.folds();
                 self.doc = Document::new(&src);
+                self.doc.restore_folds(&folds);
                 self.heights.clear();
             }
         } else {
@@ -217,10 +316,11 @@ impl Editor {
         self.serial += 1;
     }
     fn focus(&mut self, pos: Caret) {
+        self.typing_style = None;
         let i = pos.0.min(self.doc.blocks.len() - 1);
         let block = &self.doc.blocks[i];
         let last = block.table.as_ref().map_or_else(
-            || block.text.chars().count(),
+            || Inline::layout(block.kind(), block.label(), f32::INFINITY).len(),
             |t| t.rows.len() * t.columns() - 1,
         );
         self.caret = Caret(i, pos.1.min(last));
@@ -277,7 +377,7 @@ impl Editor {
         }
         b.convert(marker);
         let cursor = if marker == "```" {
-            4
+            0
         } else {
             b.text.chars().count()
         };
@@ -368,7 +468,10 @@ impl Editor {
         if b.kind() == Kind::Code {
             return None;
         }
-        let before = &b.text[..byte(&b.text, self.caret.1)];
+        let at = Inline::layout(b.kind(), b.label(), f32::INFINITY)
+            .hit(self.caret.1)
+            .0;
+        let before = &b.text[..byte(&b.text, at)];
         if let Some(query) = before.strip_prefix('/')
             && before == b.text
         {
@@ -502,11 +605,17 @@ impl Editor {
                 }
             } else {
                 let mut b = self.doc.blocks[i].clone();
-                let mut end = byte(&b.text, self.caret.1);
+                let mut end = byte(
+                    &b.text,
+                    Inline::layout(b.kind(), b.label(), f32::INFINITY)
+                        .hit(self.caret.1)
+                        .0,
+                );
                 if b.text[end..].starts_with("]]") {
                     end += 2
                 }
-                let pos = b.text[..start].chars().count() + value.chars().count() + 2;
+                let pos = Inline::layout(b.kind(), &b.text[..start - 2], f32::INFINITY).len()
+                    + value.chars().count();
                 b.text.replace_range(start..end, &format!("{value}]]"));
                 self.doc.change(i..i + 1, vec![b], self.caret);
                 self.modified(Caret(i, pos));
@@ -517,7 +626,7 @@ impl Editor {
 
     fn keyboard(&mut self, ui: &Ui, i: usize, sel: Range<usize>, galley: &Galley) -> bool {
         let b = &self.doc.blocks[i];
-        let len = b.text.chars().count();
+        let len = galley.text().chars().count();
         let range = self.visible_blocks();
         let n = range.end;
         let root = self.zoom.last() == Some(&i);
@@ -526,16 +635,8 @@ impl Editor {
         let up = key(ui, Modifiers::COMMAND | Modifiers::SHIFT, Key::ArrowUp);
         let down = key(ui, Modifiers::COMMAND | Modifiers::SHIFT, Key::ArrowDown);
         if up || down {
-            if root || (up && self.zoom.last() == Some(&i.saturating_sub(1))) {
-                return false;
-            }
-            let to = if up {
-                i.saturating_sub(1)
-            } else {
-                (i + 1).min(n - 1)
-            };
-            self.doc.move_to(i, to);
-            self.modified(Caret(to, pos));
+            self.move_by_key(i, up, pos);
+            return self.focus.is_some();
         } else if b.kind() == Kind::Code && key(ui, Modifiers::COMMAND, Key::Enter) {
             self.insert_blank(i + 1);
         } else if b.kind() != Kind::Code && key(ui, Modifiers::NONE, Key::Enter) {
@@ -548,6 +649,17 @@ impl Editor {
                 self.doc.change(i..i + 1, vec![b], self.caret);
                 self.modified(Caret(i, 0));
             } else if i > range.start {
+                let prev = self.previous_visible(i);
+                if prev + 1 < i {
+                    self.toggle_fold(prev);
+                    self.focus(Caret(i, pos));
+                    return true;
+                }
+                if matches!(self.doc.blocks[prev].kind(), Kind::Image | Kind::Divider)
+                    && !b.text.is_empty()
+                {
+                    return false;
+                }
                 let cursor = self.doc.merge(i);
                 self.modified(cursor);
             } else {
@@ -555,6 +667,16 @@ impl Editor {
             }
         } else if sel.is_empty() && pos == len && i + 1 < n && key(ui, Modifiers::NONE, Key::Delete)
         {
+            if self.next_visible(i) > i + 1 {
+                self.toggle_fold(i);
+                self.focus(Caret(i, pos));
+                return true;
+            }
+            if matches!(self.doc.blocks[i + 1].kind(), Kind::Image | Kind::Divider)
+                && !b.text.is_empty()
+            {
+                return false;
+            }
             let cursor = self.doc.merge(i + 1);
             self.modified(cursor);
         } else if b.kind() != Kind::Code && ui.input(|k| k.key_pressed(Key::Tab)) {
@@ -572,24 +694,59 @@ impl Editor {
             && ((row == 0 && key(ui, Modifiers::NONE, Key::ArrowUp))
                 || (pos == 0 && key(ui, Modifiers::NONE, Key::ArrowLeft)))
         {
-            self.focus(Caret(i - 1, self.doc.blocks[i - 1].text.chars().count()));
+            let mut prev = self.previous_visible(i);
+            while matches!(self.doc.blocks[prev].kind(), Kind::Image | Kind::Divider) {
+                if prev == range.start {
+                    return false;
+                }
+                prev = self.previous_visible(prev);
+            }
+            self.focus(Caret(prev, usize::MAX));
         } else if sel.is_empty()
-            && i + 1 < n
+            && self.next_visible(i) < n
             && ((row + 1 >= galley.rows.len() && key(ui, Modifiers::NONE, Key::ArrowDown))
                 || (pos == len && key(ui, Modifiers::NONE, Key::ArrowRight)))
         {
-            self.focus(Caret(i + 1, 0));
+            let mut next = self.next_visible(i);
+            while next < n && matches!(self.doc.blocks[next].kind(), Kind::Image | Kind::Divider) {
+                next = self.next_visible(next);
+            }
+            if next >= n {
+                return false;
+            }
+            self.focus(Caret(next, 0));
         } else {
             for (k, marker) in [(Key::B, "**"), (Key::I, "*")] {
                 if key(ui, Modifiers::COMMAND, k) {
+                    if b.kind() == Kind::Code {
+                        return false;
+                    }
+                    if sel.is_empty() {
+                        self.typing_style = if self
+                            .typing_style
+                            .as_ref()
+                            .is_some_and(|(m, _)| *m == marker)
+                        {
+                            None
+                        } else {
+                            Some((marker, pos..pos))
+                        };
+                        return false;
+                    }
                     let mut b = b.clone();
-                    b.text.insert_str(byte(&b.text, sel.end), marker);
-                    b.text.insert_str(byte(&b.text, pos), marker);
+                    let inline = Inline::layout(b.kind(), b.label(), f32::INFINITY);
+                    // The inline parser cannot nest emphasis around links. Preserve their targets.
+                    if inline.contains_link(&sel) {
+                        return false;
+                    }
+                    b.text = inline.slice(b.label(), 0..pos)
+                        + marker
+                        + &galley.text()[byte(galley.text(), pos)..byte(galley.text(), sel.end)]
+                        + marker
+                        + &inline.slice(b.label(), sel.end..inline.len())
+                        + &b.text[b.label().len()..];
                     self.doc.change(i..i + 1, vec![b], self.caret);
-                    self.modified(Caret(
-                        i,
-                        sel.end + marker.len() + if sel.is_empty() { 0 } else { marker.len() },
-                    ));
+                    self.modified(Caret(i, sel.end));
                     return true;
                 }
             }
@@ -652,17 +809,18 @@ impl Editor {
         }
         let mut b = self.doc.blocks[i].clone();
         let kind = b.kind();
-        let (f, _, height) = typography(self.display_kind(i));
-        let style = TextFormat {
-            font_id: f.clone(),
-            color: TEXT,
-            line_height: Some(height),
-            ..Default::default()
-        };
+        let display = self.display_kind(i);
+        let (f, _, height) = typography(display);
+        let w = ui.available_width();
+        let inline = Inline::layout(display, b.label(), w);
+        let mut visible = inline.job.text.clone();
         let mut layouter = |ui: &Ui, buf: &dyn TextBuffer, width: f32| {
-            let mut job = text::LayoutJob::default();
+            let mut job = if buf.as_str() == inline.job.text {
+                inline.job.clone()
+            } else {
+                text::LayoutJob::simple(buf.as_str().into(), f.clone(), TEXT, width)
+            };
             job.wrap.max_width = width;
-            job.append(buf.as_str(), 0., style.clone());
             ui.fonts_mut(|f| f.layout_job(job))
         };
         let state = TextEditState::load(&ctx, id).unwrap_or_default();
@@ -670,7 +828,6 @@ impl Editor {
             .cursor
             .char_range()
             .map_or(self.caret.1..self.caret.1, |r| r.as_sorted_char_range());
-        let w = ui.available_width();
         let mut done = false;
         if ctx.memory(|m| m.has_focus(id)) {
             self.stage_input(&ctx);
@@ -684,7 +841,7 @@ impl Editor {
                 ctx.request_discard("Paste table");
                 return;
             }
-            let g = layouter(ui, &b.text, w);
+            let g = layouter(ui, &visible, w);
             let anchor = ui.cursor().min
                 + g.pos_from_cursor(CCursor::new(self.caret.1))
                     .left_bottom()
@@ -697,9 +854,9 @@ impl Editor {
             ctx.request_discard("Block keyboard action");
             return;
         }
-        let mut edit = TextEdit::multiline(&mut b.text)
+        let mut edit = TextEdit::multiline(&mut visible)
             .id(id)
-            .font(f)
+            .font(f.clone())
             .layouter(&mut layouter)
             .hint_text("Type / for blocks, [[ to link a note…")
             .frame(false)
@@ -720,7 +877,39 @@ impl Editor {
         if let Some(cursor) = out.cursor_range {
             self.caret = Caret(i, cursor.primary.index);
         }
+        if !out.response.has_focus()
+            || !sel.is_empty()
+            || self
+                .typing_style
+                .as_ref()
+                .is_some_and(|(_, r)| r.end != sel.start)
+        {
+            self.typing_style = None;
+        }
         if out.response.changed() {
+            b.text = if kind == Kind::Code {
+                let fence = b.text.lines().next().unwrap();
+                format!("{fence}\n{visible}\n```")
+            } else {
+                let label = b.label();
+                let edited = if let Some((marker, run)) = &mut self.typing_style
+                    && self.caret.1 > run.end
+                    && !visible.contains('\n')
+                {
+                    let before = inline.slice(label, 0..run.start);
+                    let after = inline.slice(label, run.end..inline.len());
+                    run.end = self.caret.1;
+                    before
+                        + marker
+                        + &visible[byte(&visible, run.start)..byte(&visible, run.end)]
+                        + marker
+                        + &after
+                } else {
+                    self.typing_style = None;
+                    inline.edited(label, &visible, self.caret.1)
+                };
+                edited + &b.text[label.len()..]
+            };
             self.choice = 0;
             self.dismissed = false;
             if kind != Kind::Code && b.text.contains('\n') {
@@ -737,11 +926,16 @@ impl Editor {
                 self.doc.change(i..i + 1, pieces, Caret(i, sel.start));
                 self.modified(Caret(i + len - 1, end));
             } else {
-                let consumed = b.autocomplete();
+                b.autocomplete();
+                let rendered = Inline::layout(b.kind(), b.label(), w);
+                let reflow =
+                    rendered.job.text != visible || matches!(b.kind(), Kind::Image | Kind::Divider);
                 self.doc.edit(i, b, sel.start);
                 self.changed = true;
-                if consumed > 0 {
-                    self.focus(Caret(i, self.caret.1.saturating_sub(consumed)))
+                if reflow {
+                    let tail = visible.chars().count().saturating_sub(self.caret.1);
+                    self.focus(Caret(i, rendered.len().saturating_sub(tail)));
+                    ctx.request_discard("Render formatting");
                 }
             }
             ctx.request_repaint();
@@ -775,14 +969,14 @@ impl Editor {
             text(
                 ui.painter(),
                 r.left_center() + vec2(40., 0.),
-                "Image unavailable · Edit link",
+                "Image unavailable · Replace image…",
                 font(15.),
                 BODY,
             );
             r
         };
-        if click(ui, r, "Edit image link").clicked() {
-            self.focus(Caret(i, 2));
+        if texture.is_none() && click(ui, r, "Replace image").clicked() {
+            self.action = Some(Action::PickImage(i..i + 1));
         }
     }
 
@@ -792,9 +986,6 @@ impl Editor {
         if kind == Kind::Divider {
             let r = slot(ui, 22.);
             line(ui.painter(), r.left_center(), r.right_center(), LINE);
-            if click(ui, r, "Edit divider").clicked() {
-                self.focus(Caret(i, 3))
-            }
             return None;
         }
         let mut inline = Inline::layout(self.display_kind(i), b.label(), ui.available_width());
@@ -807,7 +998,7 @@ impl Editor {
                 .max(if b.text.is_empty() { 18. } else { 26. }),
         );
         let res = ui.interact(r, ui.id().with("preview"), Sense::click_and_drag());
-        res.widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, &b.text));
+        res.widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, galley.text()));
         if b.text.is_empty() && (res.hovered() || self.doc.blocks.len() == 1) {
             text(
                 ui.painter(),
@@ -819,7 +1010,7 @@ impl Editor {
         }
         if let Some(mouse) = res.hover_pos().or(res.interact_pointer_pos()) {
             let cursor = galley.cursor_from_pos(mouse - r.min);
-            let (char_pos, link) = inline.hit(cursor.index);
+            let (_, link) = inline.hit(cursor.index);
             let link = link.filter(|_| mouse.x < r.min.x + galley.size().x + 2.);
             ui.ctx().set_cursor_icon(if link.is_some() {
                 CursorIcon::PointingHand
@@ -830,16 +1021,44 @@ impl Editor {
                 if let Some(link) = link {
                     return Some(Action::Link(link.to_owned()));
                 }
-                self.focus(Caret(i, char_pos));
+                self.focus(Caret(i, cursor.index));
             }
         }
         ui.painter().galley(r.min, galley, BODY);
         None
     }
 
-    fn handle(&mut self, ui: &mut Ui, i: usize, r: Rect, link_name: &str) {
+    fn disclosure(&mut self, ui: &mut Ui, i: usize, mid: Pos2, count: usize) {
+        let folded = self.doc.blocks[i].folded;
+        let button = Rect::from_center_size(mid, vec2(20., 22.));
+        let label = if folded { "Expand" } else { "Collapse" };
+        let res = ui
+            .interact(button, ui.id().with(("fold", i)), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text(format!(
+                "{label} {count} {}   ⌘ ⌥ F",
+                if count == 1 { "block" } else { "blocks" }
+            ));
+        res.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, label));
+        if folded || res.hovered() {
+            ui.painter()
+                .rect_filled(button, 5., if folded { ACTIVE } else { HOVER });
+        }
+        icon(
+            ui.painter(),
+            mid,
+            17.,
+            if folded || res.hovered() { MINT } else { MUTED },
+            if folded { "right" } else { "down" },
+        );
+        if res.clicked() {
+            self.toggle_fold(i);
+            ui.ctx().request_discard("Fold blocks");
+        }
+    }
+
+    fn handle(&mut self, ui: &mut Ui, i: usize, r: Rect, mid: Pos2, link_name: &str) {
         let over = ui.rect_contains_pointer(r.expand2(vec2(0., 2.)));
-        let mid = pos2(r.left() + 29., r.top() + 13.);
         let grip = Rect::from_center_size(mid, vec2(19., 25.));
         let res = ui
             .interact(grip, ui.id().with(("handle", i)), Sense::click_and_drag())
@@ -913,6 +1132,7 @@ impl Editor {
                 }
                 if row(ui, "copy", "Duplicate block", "", false).clicked() {
                     let mut copy = self.doc.blocks[i].clone();
+                    copy.folded = false;
                     copy.text.truncate(copy.label().len());
                     self.doc.change(i + 1..i + 1, vec![copy], self.caret);
                     self.modified(Caret(i + 1, 0));
@@ -932,17 +1152,61 @@ impl Editor {
             });
     }
 
-    fn title(&self, ui: &mut Ui, path: &str) -> bool {
+    fn title(&mut self, ui: &mut Ui, path: &str) -> bool {
         let galley = ui.painter().layout(
             vault::title(path).into(),
             bold(37.),
             TEXT,
-            ui.available_width(),
+            (ui.available_width() - 36.).max(40.),
         );
         let r = slot(ui, galley.size().y.max(43.));
+        let galley_width = galley.size().x;
         ui.painter().galley(r.min, galley, TEXT);
-        let res = click(ui, r, "Rename note").on_hover_text("Rename note");
+        let crlf = self.doc.crlf;
+        let props = &mut self.doc.properties;
+        let right = r.right() - 14.;
+        let show = !props.locked && self.property_draft.is_none() && ui.rect_contains_pointer(r);
+        let room = r.width() - galley_width;
+        let wide = room > 112.;
+        let action = Rect::from_center_size(
+            pos2(right - if wide { 34. } else { 0. }, r.center().y),
+            vec2(if wide { 96. } else { 28. }, 28.),
+        );
+        let res = click(
+            ui,
+            if show { r.with_max_x(action.left()) } else { r },
+            "Rename note",
+        )
+        .on_hover_text("Rename note");
+        if show {
+            let add = click(ui, action, "Add property");
+            let color = if add.hovered() { MINT } else { MUTED };
+            if add.hovered() {
+                ui.painter().rect_filled(action, 6., HOVER);
+            }
+            icon(
+                ui.painter(),
+                action.left_center() + vec2(14., 0.),
+                15.,
+                color,
+                "plus",
+            );
+            if wide {
+                text(
+                    ui.painter(),
+                    action.left_center() + vec2(26., 0.),
+                    "Property",
+                    font(14.),
+                    color,
+                );
+            }
+            if add.clicked() {
+                self.property_draft = Some(Default::default());
+                self.active = None;
+            }
+        }
         ui.add_space(13.);
+        self.changed |= props.show(ui, crlf, &mut self.property_draft);
         res.clicked()
     }
 
@@ -969,7 +1233,7 @@ impl Editor {
             .last()
             .map_or(0, |&i| self.doc.blocks[i].indent().len());
         let mut scroll = ScrollArea::vertical()
-            .id_salt(("editor", path, self.source.is_some()))
+            .id_salt(("editor", root, path, self.source.is_some()))
             .auto_shrink([false, false]);
         if std::mem::take(&mut self.reset_scroll) {
             scroll = scroll.vertical_scroll_offset(0.);
@@ -1015,7 +1279,8 @@ impl Editor {
                         }
                         for depth in 1..self.zoom.len() {
                             let b = &self.doc.blocks[self.zoom[depth - 1]];
-                            let label = b.label().lines().next().unwrap_or("").trim();
+                            let rendered = Inline::layout(b.kind(), b.label(), f32::INFINITY);
+                            let label = rendered.job.text.lines().next().unwrap_or("").trim();
                             let short = if label.chars().count() > 32 {
                                 format!("{}…", label.chars().take(31).collect::<String>())
                             } else {
@@ -1052,9 +1317,11 @@ impl Editor {
                 None
             };
             if let Some(Caret(i, _)) = focus {
-                self.active = Some(i);
+                self.active = (!matches!(self.doc.blocks[i].kind(), Kind::Image | Kind::Divider))
+                    .then_some(i);
             }
             let jump = self.jump.take();
+            let mut skip_until = range.start;
             for i in range.start..=range.end {
                 if self.zoom.is_empty() && i == usize::from(cover) {
                     if cover {
@@ -1070,6 +1337,18 @@ impl Editor {
                 }
                 if i == range.end {
                     break;
+                }
+                if i < skip_until {
+                    continue;
+                }
+                if self.doc.blocks[i].folded {
+                    let end = self.doc.fold_end(i).min(range.end);
+                    if end <= i + 1 || target.is_some_and(|t| (i + 1..end).contains(&t)) {
+                        // Reveal search hits, outline jumps, anchors and undo targets.
+                        self.doc.blocks[i].folded = false;
+                    } else {
+                        skip_until = end;
+                    }
                 }
                 let top = ui.cursor().min.y;
                 let visible = top < ui.clip_rect().max.y + 75.
@@ -1131,7 +1410,9 @@ impl Editor {
                 let editing = self.active == Some(i);
                 let response = ui
                     .scope_builder(
-                        UiBuilder::new().id_salt(("block", i)).max_rect(rect),
+                        UiBuilder::new()
+                            .id_salt(("block", root, path, i))
+                            .max_rect(rect),
                         |ui| {
                             if kind == Kind::Table {
                                 self.grid(ui, i, editing && focus.is_some());
@@ -1139,12 +1420,9 @@ impl Editor {
                             }
                             if kind == Kind::Image {
                                 self.image_block(ui, i, root, path);
-                                if !editing {
-                                    return;
-                                }
-                                ui.add_space(6.);
+                                return;
                             }
-                            if editing {
+                            if editing && kind != Kind::Divider {
                                 self.edit(ui, i, idx, focus.is_some())
                             } else if let Some(a) = self.preview(ui, i) {
                                 self.action = Some(a);
@@ -1218,7 +1496,16 @@ impl Editor {
                     ui.scroll_to_rect(r, Some(Align::TOP));
                 }
                 if self.doc.blocks.len() == n {
-                    self.handle(ui, i, r, idx.link_name(path));
+                    let end = self.doc.fold_end(i).min(range.end);
+                    let mut mid = p - vec2(14., 0.);
+                    if matches!(kind, Kind::Heading(_)) || self.zoom.last() == Some(&i) {
+                        mid.y += (typography(self.display_kind(i)).2 - 26.) / 2.;
+                    }
+                    if end > i + 1 {
+                        self.disclosure(ui, i, mid, end - i - 1);
+                        mid.x -= 21.;
+                    }
+                    self.handle(ui, i, r, mid, idx.link_name(path));
                 }
                 if self.doc.blocks.len() != n || self.reset_scroll {
                     ui.ctx().request_discard("Block count changed");
@@ -1233,7 +1520,7 @@ impl Editor {
                         let y = if after { r.bottom() + 3. } else { r.top() - 3. };
                         ui.painter()
                             .line_segment([pos2(x, y), pos2(r.right(), y)], (2., MINT));
-                        drop_at = Some(i + usize::from(after) - usize::from(from < i));
+                        drop_at = Some(if after { self.next_visible(i) } else { i });
                     }
                 }
                 ui.add_space(if matches!(kind, Kind::Heading(_)) {
@@ -1248,8 +1535,7 @@ impl Editor {
                 && let Some(to) = drop_at
                 && from < n
             {
-                self.doc.move_to(from, to);
-                self.modified(Caret(to, 0));
+                self.move_block(from, to, 0);
             }
             let space = slot(ui, ui.available_height().max(85.));
             if ui

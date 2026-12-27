@@ -105,20 +105,35 @@ impl App {
                     }
                     r.min.y += 38.;
                 }
-                if self.prefs.current.is_empty() || self.idx.notes.is_empty() {
+                if self.active_query.is_some() {
+                    self.show_query(&mut child(ui, "query", r.shrink2(vec2(26., 20.))));
+                    return;
+                }
+                if (!self.graph && self.prefs.current.is_empty()) || self.idx.notes.is_empty() {
                     let center = r.center();
                     ui.painter().text(
                         center - vec2(0., 16.),
                         Align2::CENTER_CENTER,
                         if self.scan.is_some() {
                             "Opening vault…"
+                        } else if !self.idx.notes.is_empty() {
+                            "Open a note"
                         } else {
                             "Your vault is empty"
                         },
                         bold(26.),
                         TEXT,
                     );
-                    if self.scan.is_none()
+                    if self.scan.is_none() && !self.idx.notes.is_empty() {
+                        if button(
+                            ui,
+                            Rect::from_center_size(center + vec2(0., 38.), vec2(188., 39.)),
+                            "Search notes   ⌘ K",
+                            MINT,
+                        ) {
+                            self.prompt(Dialog::Search, "");
+                        }
+                    } else if self.scan.is_none()
                         && button(
                             ui,
                             Rect::from_center_size(center + vec2(0., 38.), vec2(148., 39.)),
@@ -275,6 +290,51 @@ impl App {
                     }
                     ui.add_space(14.);
                 }
+                let heading = section(ui, "QUERIES");
+                if tool(
+                    ui,
+                    heading.right_center() - vec2(14., 0.),
+                    "plus",
+                    "New query",
+                    MUTED,
+                )
+                .clicked()
+                {
+                    self.prompt(Dialog::Query, "");
+                }
+                let mut pick = None;
+                let mut query_action = None;
+                for path in &self.idx.queries {
+                    let response = row(
+                        ui,
+                        "table",
+                        title(path),
+                        "",
+                        self.active_query.as_ref().is_some_and(|q| q.path == *path),
+                    )
+                    .on_hover_text(path);
+                    if response.clicked() {
+                        pick = Some(path.clone());
+                    }
+                    response.context_menu(|ui| {
+                        ui.set_width(160.);
+                        for (icon, label, action) in [
+                            ("edit", "Rename…", Dialog::Rename),
+                            ("trash", "Delete…", Dialog::Delete),
+                        ] {
+                            if row(ui, icon, label, "", false).clicked() {
+                                query_action = Some((action, path.clone()));
+                                ui.close();
+                            }
+                        }
+                    });
+                }
+                if let Some((action, path)) = query_action {
+                    self.prompt(action, &path);
+                }
+                if let Some(path) = pick {
+                    self.open_query(&path);
+                }
                 let head = section(ui, "FILES");
                 if tool(
                     ui,
@@ -301,6 +361,7 @@ impl App {
                 }
                 let mut toggle = None;
                 let mut new_in = None;
+                let mut action = None;
                 for (path, is_dir) in &self.tree {
                     let r = slot(ui, 33.);
                     if !ui.is_rect_visible(r) {
@@ -313,7 +374,8 @@ impl App {
                     };
                     let indent = path.matches('/').count() as f32 * 17.;
                     let pos = r.left_center() + vec2(indent, 0.);
-                    let selected = !self.graph && self.prefs.current == *path;
+                    let selected =
+                        !self.graph && self.active_query.is_none() && self.prefs.current == *path;
                     let res = click(ui, r, path);
                     let p = ui.painter();
                     if selected || res.hovered() {
@@ -381,9 +443,33 @@ impl App {
                             navigate = Some(path.clone());
                         }
                     }
+                    Popup::context_menu(&res)
+                        .id(ui.id().with(("file menu", path)))
+                        .frame(popup())
+                        .show(|ui| {
+                            ui.set_width(160.);
+                            if *is_dir
+                                && row(ui, "newfolder", "New subfolder…", "", false).clicked()
+                            {
+                                action = Some((Dialog::Folder, format!("{path}/")));
+                                ui.close();
+                            }
+                            for (icon, label, kind) in [
+                                ("edit", "Rename…", Dialog::Rename),
+                                ("trash", "Delete…", Dialog::Delete),
+                            ] {
+                                if row(ui, icon, label, "", false).clicked() {
+                                    action = Some((kind, path.clone()));
+                                    ui.close();
+                                }
+                            }
+                        });
                     if galley.right() > r.right() {
                         res.on_hover_text(name);
                     }
+                }
+                if let Some((kind, path)) = action {
+                    self.prompt(kind, &path);
                 }
                 if let Some(dir) = toggle {
                     if !self.prefs.collapsed.remove(&dir) {
@@ -497,7 +583,7 @@ impl App {
             l,
             "back",
             "Back  ⌘ [",
-            if self.back.is_empty() && !self.graph {
+            if self.back.is_empty() && !self.graph && self.active_query.is_none() {
                 DIM
             } else {
                 BODY
@@ -521,9 +607,15 @@ impl App {
         l.x += 62.;
         line(ui.painter(), l - vec2(0., 9.), l + vec2(0., 9.), LINE);
         l.x += 19.;
-        let name = &self.prefs.current;
-        let dir = folder(name);
         let p = ui.painter().with_clip_rect(r.with_max_x(right.x - 143.));
+        if let Some(query) = &self.active_query {
+            icon(&p, l + vec2(7., 0.), 18., MINT, "table");
+            text(&p, l + vec2(26., 0.), title(&query.path), font(16.), BODY);
+            if tool(ui, right, "close", "Close query", BODY).clicked() {
+                self.active_query = None;
+            }
+            return;
+        }
         if self.graph {
             icon(&p, l + vec2(7., 0.), 18., MINT, "graph");
             text(&p, l + vec2(26., 0.), "Graph view", font(16.), BODY);
@@ -532,25 +624,11 @@ impl App {
             }
             return;
         }
-        if name.is_empty() {
+        self.tab_strip(ui, r.with_min_x(l.x - 7.).with_max_x(right.x - 144.));
+        if self.prefs.current.is_empty() {
             return;
         }
-        let a = text(
-            &p,
-            l,
-            if dir.is_empty() { "Files" } else { dir },
-            font(15.),
-            MUTED,
-        );
-        icon(&p, a.right_center() + vec2(15., 0.), 11., DIM, "right");
-        text(
-            &p,
-            a.right_center() + vec2(30., 0.),
-            title(name),
-            font(15.),
-            BODY,
-        );
-        let fav = self.prefs.favorites.contains(name);
+        let fav = self.prefs.favorites.contains(&self.prefs.current);
         if tool(
             ui,
             right - vec2(118., 0.),
@@ -594,6 +672,15 @@ impl App {
                 }
                 if row(ui, "folder", "Show in Finder", "", false).clicked() {
                     self.reveal(true);
+                }
+                if self.editor.source.is_none() {
+                    rule(ui, 6.);
+                    if row(ui, "right", "Collapse all", "", false).clicked() {
+                        self.editor.fold_all(true);
+                    }
+                    if row(ui, "down", "Expand all", "", false).clicked() {
+                        self.editor.fold_all(false);
+                    }
                 }
                 rule(ui, 6.);
                 if row(ui, "settings", "Settings…", "⌘ ,", false).clicked() {
@@ -725,10 +812,14 @@ impl App {
                     .iter()
                     .take(self.editor.caret.0 + 1)
                     .rposition(|b| matches!(b.kind(), Kind::Heading(_)));
+                let mut selected = None;
                 for (i, b) in self.editor.doc.blocks.iter().enumerate() {
                     if let Kind::Heading(depth) = b.kind() {
                         let r = slot(ui, 32.);
-                        let res = click(ui, r, &b.text);
+                        let label = inline::Inline::layout(b.kind(), b.label(), f32::INFINITY)
+                            .job
+                            .text;
+                        let res = click(ui, r, &label);
                         let active = current.map_or(!any, |at| at == i);
                         if res.hovered() {
                             ui.painter().rect_filled(r, 6., HOVER);
@@ -741,16 +832,18 @@ impl App {
                         text(
                             &ui.painter_at(r),
                             r.left_center() + vec2(18. + depth.saturating_sub(2) as f32 * 10., 0.),
-                            b.label(),
+                            &label,
                             font(15.),
                             if active { MINT } else { BODY },
                         );
                         if res.clicked() {
-                            self.editor.jump = Some(i);
-                            self.editor.caret.0 = i;
+                            selected = Some(i);
                         }
                         any = true;
                     }
+                }
+                if let Some(i) = selected {
+                    self.editor.jump_to(i);
                 }
                 if !any {
                     let r = slot(ui, 29.);
@@ -833,6 +926,11 @@ impl App {
         use Dialog::*;
         let (heading, ok, detail) = match d {
             Search => ("Search vault", "Create note", ""),
+            Query => (
+                "New query",
+                "Create",
+                "Save a table view of the notes in your vault.",
+            ),
             New => (
                 "New note",
                 "Create",
@@ -843,6 +941,21 @@ impl App {
                 "Create",
                 "Separate nested folders with a slash.",
             ),
+            Rename if self.idx.queries.contains(&self.target) => (
+                "Rename query",
+                "Rename",
+                "The notes in this query will stay in place.",
+            ),
+            Delete if self.idx.queries.contains(&self.target) => (
+                "Move query to trash?",
+                "Move to trash",
+                "Only the saved query will be removed. Your notes will stay in place.",
+            ),
+            Rename if self.target_dir => (
+                "Rename folder",
+                "Rename",
+                "Existing links in other files will keep their original paths.",
+            ),
             Rename => (
                 "Rename or move",
                 "Rename",
@@ -852,6 +965,11 @@ impl App {
                 "Save a copy",
                 "Save copy",
                 "Your original file will stay in place.",
+            ),
+            Delete if self.target_dir => (
+                "Move folder to trash?",
+                "Move to trash",
+                "The folder and all its contents will move to the vault’s .trash folder.",
             ),
             Delete => (
                 "Move note to trash?",
@@ -883,37 +1001,45 @@ impl App {
                 .clicked();
                 ui.add_space(16.);
                 if d == Help {
-                    for (title, key) in [
-                        ("New note", "⌘ N"),
-                        ("Search vault", "⌘ K"),
-                        ("Daily note", "⌘ T"),
-                        ("Graph view", "⌘ G"),
-                        ("Favorite note", "⌘ D"),
-                        ("Open a folder", "⌘ O"),
-                        ("Markdown source", "⌘ /"),
-                        ("Undo / redo", "⌘ Z  /  ⇧ ⌘ Z"),
-                        ("Zoom in / out", "⌥ ⌘ →  /  ←"),
-                        ("Move a block", "⇧ ⌘ ↑  /  ↓"),
-                        ("Settings", "⌘ ,"),
-                        ("Block menu", "/"),
-                        ("Insert table", "/table"),
-                        ("Table · across / down", "Tab  /  Enter"),
-                        ("Exit table or code block", "⌘ Enter"),
-                        ("Link a note", "[["),
-                        ("Bold / italic", "⌘ B  /  ⌘ I"),
-                    ] {
-                        let r = slot(ui, 26.);
-                        text(ui.painter(), r.left_center(), title, font(16.), BODY);
-                        ui.painter().text(
-                            r.right_center(),
-                            Align2::RIGHT_CENTER,
-                            key,
-                            bold(15.),
-                            MINT,
-                        );
-                    }
+                    ScrollArea::vertical()
+                        .max_height(ctx.content_rect().height() - 172.)
+                        .show(ui, |ui| {
+                            for (title, key) in [
+                                ("New note", "⌘ N"),
+                                ("Search vault", "⌘ K"),
+                                ("Close tab", "⌘ W"),
+                                ("Next / previous tab", "⌃ Tab  /  ⇧ ⌃ Tab"),
+                                ("Select tab", "⌘ 1–9"),
+                                ("Collapse / expand", "⌘ ⌥ F"),
+                                ("Daily note", "⌘ T"),
+                                ("Graph view", "⌘ G"),
+                                ("Favorite note", "⌘ D"),
+                                ("Open a folder", "⌘ O"),
+                                ("Markdown source", "⌘ /"),
+                                ("Undo / redo", "⌘ Z  /  ⇧ ⌘ Z"),
+                                ("Zoom in / out", "⌥ ⌘ →  /  ←"),
+                                ("Move a block", "⇧ ⌘ ↑  /  ↓"),
+                                ("Settings", "⌘ ,"),
+                                ("Block menu", "/"),
+                                ("Insert table", "/table"),
+                                ("Table · across / down", "Tab  /  Enter"),
+                                ("Exit table or code block", "⌘ Enter"),
+                                ("Link a note", "[["),
+                                ("Bold / italic", "⌘ B  /  ⌘ I"),
+                            ] {
+                                let r = slot(ui, 26.);
+                                text(ui.painter(), r.left_center(), title, font(16.), BODY);
+                                ui.painter().text(
+                                    r.right_center(),
+                                    Align2::RIGHT_CENTER,
+                                    key,
+                                    bold(15.),
+                                    MINT,
+                                );
+                            }
+                        });
                 } else if matches!(d, Delete | Reload) {
-                    ui.label(RichText::new(&self.prefs.current).size(18.).color(TEXT));
+                    ui.label(RichText::new(&self.target).size(18.).color(TEXT));
                 } else {
                     let id = ui.id().with("query");
                     let previous = self.choice;
@@ -933,7 +1059,11 @@ impl App {
                             .text_color(TEXT)
                             .hint_text(if d == Search {
                                 "Search titles, text or #tags"
-                            } else if d == Folder {
+                            } else if d == Query
+                                || (d == Rename && self.idx.queries.contains(&self.target))
+                            {
+                                "Query name"
+                            } else if d == Folder || (d == Rename && self.target_dir) {
                                 "Folder name"
                             } else {
                                 "Note name"
@@ -945,8 +1075,12 @@ impl App {
                         field.request_focus();
                         let mut state = text_edit::TextEditState::default();
                         let len = self.query.chars().count();
-                        let start = if d == New && self.query.ends_with('/') {
+                        let start = if matches!(d, New | Folder) && self.query.ends_with('/') {
                             len
+                        } else if d == Rename {
+                            self.query
+                                .rsplit_once('/')
+                                .map_or(0, |(dir, _)| dir.chars().count() + 1)
                         } else {
                             0
                         };
@@ -970,7 +1104,8 @@ impl App {
                         let n = self.results.len();
                         if n > 0 {
                             self.choice = self.choice.min(n - 1);
-                            let mut scroll = ScrollArea::vertical().max_height(322.);
+                            let mut scroll = ScrollArea::vertical()
+                                .max_height(322_f32.min(ctx.content_rect().height() - 214.));
                             if field.changed() || self.first || previous != self.choice {
                                 scroll = scroll.vertical_scroll_offset(
                                     self.choice.saturating_sub(3) as f32 * 46.,
@@ -978,7 +1113,8 @@ impl App {
                             }
                             scroll.show_rows(ui, 46., n, |ui, range| {
                                 for j in range {
-                                    let key = &self.results[j];
+                                    let hit = &self.results[j];
+                                    let key = &hit.path;
                                     let r = slot(ui, 46.);
                                     let res = click(ui, r, key);
                                     if res.hovered() || self.choice == j {
@@ -1003,21 +1139,10 @@ impl App {
                                         bold(16.),
                                         c,
                                     );
-                                    let q = self.query.to_lowercase();
-                                    let snippet =
-                                        if !q.is_empty() && !key.to_lowercase().contains(&q) {
-                                            self.idx.notes[key]
-                                                .text
-                                                .lines()
-                                                .find(|l| l.to_lowercase().contains(&q))
-                                                .unwrap_or(key)
-                                        } else {
-                                            key
-                                        };
                                     text(
                                         &ui.painter_at(r),
                                         r.min + vec2(36., 33.),
-                                        &snippet.chars().take(125).collect::<String>(),
+                                        &hit.preview(&self.idx.notes[key]),
                                         font(14.),
                                         MUTED,
                                     );

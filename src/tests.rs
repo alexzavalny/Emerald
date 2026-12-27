@@ -63,6 +63,231 @@ impl UiTest {
 }
 
 #[test]
+fn fuzzy_search_previews_and_reveals_folded_matches() {
+    let root = tempfile::tempdir().unwrap();
+    let source = "# Day one\r\n```\r\nline\r\n```\r\n## Day two\r\n| Stop | Time |\r\n| --- | --- |\r\n| Central market | Noon |\r\nWeekend in Riga";
+    vault::create(root.path(), "A.md", b"Home").unwrap();
+    vault::create(root.path(), "Trips.md", source.as_bytes()).unwrap();
+    let mut t = UiTest::open(root.path());
+    assert!(t.app.open("Trips.md", true));
+    t.app.editor.fold_all(true);
+    assert!(t.app.open("A.md", true));
+    for (q, expected, block) in [
+        ("riga weeknd", "Weekend in Riga", 4),
+        ("market cetnral", "| Central market | Noon |", 3),
+    ] {
+        t.key(Key::K, Modifiers::COMMAND);
+        t.type_text(q);
+        assert_eq!(t.app.results.len(), 1);
+        let hit = &t.app.results[0];
+        assert_eq!(hit.preview(&t.app.idx.notes[&hit.path]), expected);
+        t.key(Key::Enter, Modifiers::NONE);
+        assert_eq!(t.app.prefs.current, "Trips.md");
+        assert_eq!(t.app.editor.caret.0, block);
+        assert!(!t.app.editor.doc.blocks[0].folded);
+        assert!(!t.app.editor.doc.blocks[2].folded);
+        assert_eq!(t.app.editor.markdown(), source);
+        t.app.editor.fold_all(true);
+    }
+    assert_eq!(t.app.prefs.tabs, ["A.md", "Trips.md"]);
+}
+
+#[test]
+fn nested_folds_skip_hidden_blocks_and_reveal_links() {
+    let root = tempfile::tempdir().unwrap();
+    let source = "# Plans\n- Hike\n  - Lake ^lake\n- Cycle\n# Notes\nDetails";
+    vault::create(root.path(), "A.md", source.as_bytes()).unwrap();
+    let mut t = UiTest::open(root.path());
+    t.click(pos2(275., 210.));
+    assert!(t.app.editor.doc.blocks[1].folded);
+    t.click(pos2(275., 171.));
+    assert!(t.app.editor.doc.blocks[0].folded);
+    t.click(pos2(275., 171.));
+    assert!(!t.app.editor.doc.blocks[0].folded);
+    assert!(t.app.editor.doc.blocks[1].folded);
+    t.click(pos2(370., 210.));
+    t.key(Key::ArrowDown, Modifiers::NONE);
+    assert_eq!(t.app.editor.caret.0, 3);
+    t.key(Key::ArrowUp, Modifiers::NONE);
+    assert_eq!(t.app.editor.caret.0, 1);
+    t.app.editor.fold_all(true);
+    t.frame(vec![]);
+    assert_eq!(t.app.editor.doc.folds().len(), 3);
+    t.app.follow(&t.ctx, "A#^lake".into());
+    t.frame(vec![]);
+    assert!(!t.app.editor.doc.blocks[0].folded);
+    assert!(!t.app.editor.doc.blocks[1].folded);
+    assert!(t.app.editor.doc.blocks[4].folded);
+    assert_eq!(t.app.editor.markdown(), source);
+    assert!(t.app.dirty.is_none());
+    t.app.editor.fold_all(false);
+    assert!(t.app.editor.doc.folds().is_empty());
+}
+
+#[test]
+fn folding_moves_with_content_and_survives_source_edits() {
+    let root = tempfile::tempdir().unwrap();
+    let source = "# A\nFirst\n# B\nSecond\n";
+    vault::create(root.path(), "A.md", source.as_bytes()).unwrap();
+    let mut t = UiTest::open(root.path());
+    t.app.editor.fold_all(true);
+    t.frame(vec![]);
+    t.click(pos2(380., 170.));
+    t.key(Key::ArrowDown, Modifiers::COMMAND | Modifiers::SHIFT);
+    assert_eq!(t.app.editor.markdown(), "# B\nSecond\n\n# A\nFirst");
+    t.key(Key::Z, Modifiers::COMMAND);
+    assert_eq!(t.app.editor.markdown(), source);
+    assert!(t.app.editor.doc.blocks[0].folded);
+    t.key(Key::F, Modifiers::COMMAND | Modifiers::ALT);
+    assert!(!t.app.editor.doc.blocks[0].folded);
+    assert!(t.app.dialog.is_none());
+    t.key(Key::Slash, Modifiers::COMMAND);
+    t.app
+        .editor
+        .source
+        .as_mut()
+        .unwrap()
+        .insert_str(0, "Intro\n");
+    t.key(Key::Slash, Modifiers::COMMAND);
+    assert!(t.app.editor.doc.blocks[3].folded);
+    t.key(Key::K, Modifiers::COMMAND);
+    t.type_text("Second");
+    t.key(Key::Enter, Modifiers::NONE);
+    assert!(!t.app.editor.doc.blocks[3].folded);
+}
+
+#[test]
+fn tab_clicks_shortcuts_and_conflict_protection() {
+    let root = tempfile::tempdir().unwrap();
+    let a = root.path().join("A.md");
+    fs::write(&a, "").unwrap();
+    vault::create(root.path(), "B.md", b"Bee").unwrap();
+    let mut t = UiTest::open(root.path());
+    t.type_text("Alpha");
+    t.click(pos2(560., 25.));
+    assert!(t.app.dialog == Some(Dialog::Search));
+    t.type_text("Bee");
+    t.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(fs::read_to_string(&a).unwrap(), "Alpha");
+    assert_eq!(t.app.prefs.tabs, ["A.md", "B.md"]);
+    t.click(pos2(414., 25.));
+    assert_eq!(t.app.prefs.current, "A.md");
+    t.key(Key::Z, Modifiers::COMMAND);
+    assert_eq!(t.app.editor.markdown(), "");
+    t.key(Key::Z, Modifiers::COMMAND | Modifiers::SHIFT);
+    assert_eq!(t.app.editor.markdown(), "Alpha");
+    t.key(Key::Tab, Modifiers::CTRL);
+    assert_eq!(t.app.prefs.current, "B.md");
+    t.key(Key::Slash, Modifiers::COMMAND);
+    t.key(Key::Tab, Modifiers::CTRL | Modifiers::SHIFT);
+    assert_eq!(t.app.prefs.current, "A.md");
+    t.key(Key::Num2, Modifiers::COMMAND);
+    assert_eq!(t.app.editor.source.as_deref(), Some("Bee"));
+    assert!(t.app.open("A.md", true));
+    assert_eq!(t.app.prefs.tabs, ["A.md", "B.md"]);
+    t.frame(vec![]);
+    assert_eq!(t.app.editor.markdown(), "Alpha");
+    t.key(Key::End, Modifiers::NONE);
+    t.type_text("!");
+    assert_eq!(t.app.editor.markdown(), "Alpha!");
+    fs::write(&a, "external").unwrap();
+    t.key(Key::W, Modifiers::COMMAND);
+    assert!(t.app.failed);
+    assert_eq!(t.app.prefs.current, "A.md");
+    t.key(Key::Num2, Modifiers::COMMAND);
+    assert_eq!(t.app.editor.markdown(), "Alpha!");
+    assert_eq!(fs::read_to_string(&a).unwrap(), "external");
+    t.app.prompt(Dialog::Reload, "");
+    assert!(t.app.submit(&t.ctx));
+    t.app.dialog = None;
+    t.frame(vec![]);
+    t.click(pos2(525., 25.));
+    assert_eq!(t.app.prefs.current, "B.md");
+    assert_eq!(t.app.prefs.tabs, ["B.md"]);
+    t.key(Key::W, Modifiers::COMMAND);
+    assert!(t.app.prefs.current.is_empty());
+    assert!(t.app.prefs.tabs.is_empty());
+    assert!(a.is_file());
+    t.key(Key::G, Modifiers::COMMAND);
+    assert!(t.app.graph);
+    t.key(Key::W, Modifiers::COMMAND);
+    assert!(!t.app.graph);
+    assert!(t.app.prefs.tabs.is_empty());
+    assert!(t.app.open("A.md", true));
+    assert_eq!(t.app.editor.markdown(), "external");
+}
+
+#[test]
+fn overflow_tabs_stay_in_place_and_close_independently() {
+    let root = tempfile::tempdir().unwrap();
+    for i in 1..=8 {
+        vault::create(root.path(), &format!("Note {i}.md"), b"Body").unwrap();
+    }
+    let mut t = UiTest::open(root.path());
+    for i in 2..=8 {
+        assert!(t.app.open(&format!("Note {i}.md"), true));
+    }
+    t.frame(vec![]);
+    t.click(pos2(400., 25.));
+    assert_eq!(t.app.prefs.current, "Note 4.md");
+    t.click(pos2(535., 25.));
+    assert_eq!(t.app.prefs.current, "Note 5.md");
+    t.click(pos2(463., 25.));
+    assert_eq!(t.app.prefs.current, "Note 5.md");
+    assert!(!t.app.prefs.tabs.iter().any(|p| p == "Note 4.md"));
+    assert_eq!(t.app.parked.len(), 6);
+    t.click(pos2(1058., 25.));
+    assert!(Popup::is_any_open(&t.ctx));
+    t.key(Key::Escape, Modifiers::NONE);
+    t.key(Key::Num1, Modifiers::COMMAND);
+    assert_eq!(t.app.prefs.current, "Note 1.md");
+    t.key(Key::Tab, Modifiers::CTRL | Modifiers::SHIFT);
+    assert_eq!(t.app.prefs.current, "Note 8.md");
+}
+
+#[test]
+fn tab_session_rename_trash_and_external_changes() {
+    let root = tempfile::tempdir().unwrap();
+    let source = "# Title\nFirst\n## Sub\nChild\n# Next";
+    vault::create(root.path(), "A.md", source.as_bytes()).unwrap();
+    vault::create(root.path(), "B.md", b"Bee").unwrap();
+    let mut t = UiTest::open(root.path());
+    t.app.editor.toggle_fold(2);
+    t.app.editor.zoom_in(0);
+    assert!(t.app.open("B.md", true));
+    assert!(t.app.open("A.md", true));
+    assert_eq!(t.app.editor.visible_blocks(), 0..4);
+    assert!(t.app.editor.doc.blocks[2].folded);
+    t.app.prompt(Dialog::Rename, "");
+    t.app.query = "Work/New".into();
+    assert!(t.app.submit(&t.ctx));
+    assert_eq!(t.app.prefs.tabs, ["Work/New.md", "B.md"]);
+    t.app.persist();
+    let json = serde_json::to_string(&t.app.prefs).unwrap();
+    assert!(!json.contains("Sub"));
+    let mut t = UiTest::open(root.path());
+    t.app.prefs = serde_json::from_str(&json).unwrap();
+    t.app.idx = Index::default();
+    t.app.refresh(&t.ctx);
+    while t.app.scan.is_some() {
+        t.app.accept_scan();
+        std::thread::yield_now();
+    }
+    assert_eq!(t.app.prefs.current, "Work/New.md");
+    assert!(t.app.editor.doc.blocks[2].folded);
+    assert!(t.app.open("B.md", true));
+    fs::write(root.path().join("Work/New.md"), format!("Intro\n{source}")).unwrap();
+    assert!(t.app.open("Work/New.md", true));
+    assert_eq!(t.app.editor.doc.blocks[0].label(), "Intro");
+    assert!(t.app.editor.doc.blocks[3].folded);
+    t.app.prompt(Dialog::Delete, "");
+    assert!(t.app.submit(&t.ctx));
+    assert_eq!(t.app.prefs.current, "B.md");
+    assert_eq!(t.app.prefs.tabs, ["B.md"]);
+    assert!(t.app.prefs.folds.is_empty());
+}
+
+#[test]
 fn edit_save_and_reopen() {
     let root = tempfile::tempdir().unwrap();
     vault::create(root.path(), "Ideas.md", b"Creative prompt").unwrap();
@@ -91,7 +316,8 @@ fn edit_save_and_reopen() {
     assert_eq!(fs::read_to_string(&path).unwrap(), expected);
     t.key(Key::K, Modifiers::COMMAND);
     t.type_text("Creative prompt");
-    assert_eq!(t.app.results, ["Ideas.md"]);
+    assert_eq!(t.app.results.len(), 1);
+    assert_eq!(t.app.results[0].path, "Ideas.md");
     t.key(Key::Enter, Modifiers::NONE);
     assert_eq!(t.app.prefs.current, "Ideas.md");
     assert_eq!(t.app.backlinks.len(), 1);
@@ -156,13 +382,18 @@ fn large_vault() {
         assert_eq!(idx.search("Entry 9876").len(), 1);
     }
     let search = start.elapsed() / 25;
+    let start = Instant::now();
+    for _ in 0..25 {
+        assert_eq!(idx.search("tseting").len(), 10_000);
+    }
+    let fuzzy = start.elapsed() / 25;
     let mut test = UiTest::open(temp.path());
     let start = Instant::now();
     for _ in 0..60 {
         test.frame(vec![])
     }
     println!(
-        "10,000 notes: scan {scan:?}, search {search:?}, idle UI layout {:?} per frame",
+        "10,000 notes: scan {scan:?}, search {search:?}, fuzzy {fuzzy:?}, idle UI layout {:?} per frame",
         start.elapsed() / 60
     );
 }
@@ -189,7 +420,7 @@ fn drag_block_and_follow_anchor() {
     assert_eq!(t.app.editor.markdown(), "Second\nThird\nFirst");
     let id = t.app.editor.doc.reference_block(2);
     assert_eq!(t.app.editor.doc.reference_block(2), id);
-    t.app.editor.doc.move_to(2, 1);
+    t.app.editor.doc.move_range(2..3, 1);
     assert!(t.app.save());
     let mut t = UiTest::open(&path);
     t.app.follow(&t.ctx, format!("A#^{id}"));
@@ -314,7 +545,8 @@ fn image_import_and_reopen() {
     assert_eq!(t.app.editor.markdown(), expected);
     assert_eq!(t.app.editor.doc.blocks[1].kind(), document::Kind::Image);
     t.click(pos2(400., 206.));
-    assert!(t.ctx.wants_keyboard_input());
+    assert!(!t.ctx.wants_keyboard_input());
+    assert_eq!(t.app.editor.markdown(), expected);
     let out = t.ctx.run(RawInput::default(), |ctx| {
         t.app.update(ctx, &mut eframe::Frame::_new_kittest())
     });
@@ -727,5 +959,204 @@ fn table_right_click_column_removal_closes_menu() {
     assert_eq!(
         t.app.editor.doc.blocks[0].table.as_ref().unwrap().columns(),
         4
+    );
+}
+
+#[test]
+fn normal_editing_keeps_markup_out_of_the_text_field() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("A.md");
+    fs::write(
+        &path,
+        "**Hi** [[Ideas|Lake]] ^ref\n---\n![Lake](missing.png)\nNext",
+    )
+    .unwrap();
+    let mut t = UiTest::open(&path);
+    t.click(pos2(550., 152.));
+    assert_eq!(t.app.editor.caret.1, 7);
+    t.type_text("!");
+    assert_eq!(
+        t.app.editor.doc.blocks[0].text,
+        "**Hi** [[Ideas|Lake]]! ^ref"
+    );
+    t.key(Key::ArrowRight, Modifiers::NONE);
+    assert_eq!(t.app.editor.caret.0, 3);
+    t.key(Key::ArrowLeft, Modifiers::NONE);
+    assert_eq!(t.app.editor.caret.0, 0);
+    t.key(Key::B, Modifiers::COMMAND);
+    t.type_text("a");
+    t.type_text("b");
+    assert_eq!(
+        t.app.editor.doc.blocks[0].text,
+        "**Hi** [[Ideas|Lake]]!**ab** ^ref"
+    );
+}
+
+#[test]
+fn tree_menu_targets_inactive_note_and_confirms_delete() {
+    let root = tempfile::tempdir().unwrap();
+    vault::create(root.path(), "A.md", b"Alpha").unwrap();
+    vault::create(root.path(), "B.md", b"Beta").unwrap();
+    let mut t = UiTest::open(root.path());
+    let menu = |t: &mut UiTest, offset: f32| {
+        let pos = pos2(92., 341.);
+        t.frame(vec![Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            t.frame(vec![Event::PointerButton {
+                pos,
+                button: PointerButton::Secondary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            }]);
+        }
+        t.frame(vec![]);
+        t.click(pos + vec2(50., offset));
+    };
+    menu(&mut t, 22.);
+    assert!(t.app.dialog == Some(Dialog::Rename));
+    assert_eq!(t.app.query, "B");
+    t.type_text("C");
+    t.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(fs::read(root.path().join("C.md")).unwrap(), b"Beta");
+    menu(&mut t, 55.);
+    assert!(t.app.dialog == Some(Dialog::Delete));
+    assert_eq!(t.app.target, "C.md");
+    t.key(Key::Escape, Modifiers::NONE);
+    assert!(root.path().join("C.md").exists());
+    menu(&mut t, 55.);
+    t.key(Key::Enter, Modifiers::NONE);
+    assert!(!root.path().join("C.md").exists());
+    assert_eq!(t.app.prefs.current, "A.md");
+    assert_eq!(t.app.editor.markdown(), "Alpha");
+}
+
+#[test]
+fn tree_folder_actions_preserve_unrelated_tabs() {
+    let root = tempfile::tempdir().unwrap();
+    for path in ["A.md", "Work/B.md", "Work/Sub/C.md", "Working/D.md"] {
+        vault::create(root.path(), path, b"text").unwrap();
+    }
+    let mut t = UiTest::open(root.path());
+    t.app.open("Work/B.md", true);
+    t.app.open("Work/Sub/C.md", true);
+    t.app.favorite();
+    t.app.prompt(Dialog::Rename, "Work");
+    t.app.query = "Working".into();
+    assert!(!t.app.submit(&t.ctx));
+    t.app.query = "New".into();
+    assert!(t.app.submit(&t.ctx));
+    assert_eq!(t.app.prefs.current, "New/Sub/C.md");
+    assert!(t.app.parked.contains_key("New/B.md"));
+    assert!(t.app.prefs.favorites.contains("New/Sub/C.md"));
+    t.app.prompt(Dialog::Delete, "New");
+    assert!(t.app.submit(&t.ctx));
+    assert_eq!(t.app.prefs.tabs, ["A.md"]);
+    assert_eq!(t.app.prefs.current, "A.md");
+    assert!(t.app.idx.notes.contains_key("Working/D.md"));
+    assert!(t.app.prefs.favorites.is_empty());
+    let trash = fs::read_dir(root.path().join(".trash"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert!(trash.join("Sub/C.md").is_file());
+}
+
+#[test]
+fn subfolder_prompt_appends_name_and_reveals_parent() {
+    let root = tempfile::tempdir().unwrap();
+    vault::create(root.path(), "Work/A.md", b"text").unwrap();
+    let mut t = UiTest::open(root.path());
+    t.app.prefs.collapsed.insert("Work".into());
+    t.app.prompt(Dialog::Folder, "Work/");
+    t.frame(vec![]);
+    t.type_text("Plans");
+    assert_eq!(t.app.query, "Work/Plans");
+    assert!(t.app.submit(&t.ctx));
+    assert!(root.path().join("Work/Plans").is_dir());
+    assert!(!t.app.prefs.collapsed.contains("Work"));
+}
+
+#[test]
+fn edit_query_cell_and_reopen() {
+    let root = tempfile::tempdir().unwrap();
+    vault::create(
+        root.path(),
+        "A.md",
+        b"---\r\nstatus: Draft\r\n---\r\n# Body\r\n",
+    )
+    .unwrap();
+    let mut t = UiTest::open(root.path());
+    t.app.prompt(Dialog::Query, "Episodes");
+    assert!(t.app.submit(&t.ctx));
+    t.app.dialog = None;
+    t.frame(vec![]);
+    t.frame(vec![]);
+    let rect = t
+        .ctx
+        .data_mut(|d| d.get_temp::<Rect>(Id::new(("query-cell", "A.md", "status"))))
+        .unwrap();
+
+    t.click(rect.center());
+    t.key(Key::A, Modifiers::COMMAND);
+    t.type_text("Published");
+    t.key(Key::Enter, Modifiers::NONE);
+    let raw = fs::read_to_string(root.path().join("A.md")).unwrap();
+    assert_eq!(raw, "---\r\nstatus: \"Published\"\r\n---\r\n# Body\r\n");
+    assert_eq!(t.app.editor.markdown(), raw);
+    t.key(Key::W, Modifiers::COMMAND);
+    assert!(t.app.active_query.is_none());
+    let mut t = UiTest::open(root.path());
+    assert!(t.app.idx.queries.contains("Episodes.query"));
+    t.app.open_query("Episodes.query");
+    assert!(t.app.active_query.is_some());
+    t.app.prompt(Dialog::Rename, "Episodes.query");
+    t.app.query = "Videos".into();
+    assert!(t.app.submit(&t.ctx));
+    assert_eq!(t.app.active_query.as_ref().unwrap().path, "Videos.query");
+    t.app.prompt(Dialog::Delete, "Videos.query");
+    assert!(t.app.submit(&t.ctx));
+    assert!(t.app.active_query.is_none());
+    assert_eq!(fs::read_to_string(root.path().join("A.md")).unwrap(), raw);
+}
+
+#[test]
+fn frontmatter_roundtrip_and_line_offsets() {
+    let raw = "---\n# notes\nstatus: 'Draft'\nviews: 42\n---\n# Hello\nBody";
+    let mut d = document::Document::new(raw);
+    assert_eq!(d.markdown(), raw);
+    assert_eq!(d.block_at_line(6), Some(1));
+    assert_eq!(d.blocks[0].text, "Hello");
+    d.properties.set("views", Some("100"), false);
+    assert_eq!(d.markdown(), raw.replace("42", "100"));
+    let nested = "---\nmeta:\n  tags: [a, b]\n---\nBody";
+    let mut d = document::Document::new(nested);
+    assert!(d.properties.locked);
+    d.properties.set("meta", Some("new"), false);
+    assert_eq!(d.markdown(), nested);
+}
+
+#[test]
+fn inline_property_entry_and_cancel() {
+    let root = tempfile::tempdir().unwrap();
+    vault::create(root.path(), "A.md", b"Keep this body").unwrap();
+    let mut t = UiTest::open(root.path());
+    let trigger = pos2(920., 103.);
+    t.click(trigger);
+    t.type_text("Status");
+    t.key(Key::Tab, Modifiers::NONE);
+    t.type_text("Ready");
+    t.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(
+        t.app.editor.markdown(),
+        "---\nStatus: \"Ready\"\n---\nKeep this body"
+    );
+    t.click(trigger);
+    t.type_text("Discard");
+    t.key(Key::Escape, Modifiers::NONE);
+    assert_eq!(
+        t.app.editor.markdown(),
+        "---\nStatus: \"Ready\"\n---\nKeep this body"
     );
 }

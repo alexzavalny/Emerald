@@ -158,16 +158,7 @@ impl Editor {
         let up = key(ui, Modifiers::COMMAND | Modifiers::SHIFT, Key::ArrowUp);
         let down = key(ui, Modifiers::COMMAND | Modifiers::SHIFT, Key::ArrowDown);
         if up || down {
-            let to = if up { i.saturating_sub(1) } else { i + 1 };
-            if self.visible_blocks().contains(&to)
-                && !self
-                    .zoom
-                    .last()
-                    .is_some_and(|&root| root == i || root == to)
-            {
-                self.doc.move_to(i, to);
-                self.modified(Caret(to, pos));
-            }
+            self.move_by_key(i, up, pos);
             return true;
         }
 
@@ -182,8 +173,8 @@ impl Editor {
             Some(pos + n)
         } else if key(ui, Modifiers::NONE, Key::ArrowDown) {
             if pos + n >= len {
-                if i + 1 < self.visible_blocks().end {
-                    self.focus(Caret(i + 1, 0));
+                if self.next_visible(i) < self.visible_blocks().end {
+                    self.focus(Caret(self.next_visible(i), 0));
                 }
                 return true;
             }
@@ -194,7 +185,9 @@ impl Editor {
             pos.checked_sub(1)
         } else if pos + 1 < len
             && sel.is_some_and(|s| {
-                s.is_empty() && s.primary.index == table.rows[r][c].chars().count()
+                s.is_empty()
+                    && s.primary.index
+                        == Inline::cell(&table.rows[r][c], f32::INFINITY, r == 0).len()
             })
             && key(ui, Modifiers::NONE, Key::ArrowRight)
         {
@@ -204,7 +197,9 @@ impl Editor {
         };
 
         match next {
-            None if i > self.visible_blocks().start => self.focus(Caret(i - 1, usize::MAX)),
+            None if i > self.visible_blocks().start => {
+                self.focus(Caret(self.previous_visible(i), usize::MAX))
+            }
             None => {}
             Some(next) if next < len => self.focus(Caret(i, next)),
             Some(next) => {
@@ -223,7 +218,12 @@ impl Editor {
         if let Some(pos) = active {
             if focused {
                 self.doc.end_typing();
-                let len = table.rows[pos / cols][pos % cols].chars().count();
+                let len = Inline::cell(
+                    &table.rows[pos / cols][pos % cols],
+                    f32::INFINITY,
+                    pos < cols,
+                )
+                .len();
                 select(
                     ui.ctx(),
                     id,
@@ -254,24 +254,9 @@ impl Editor {
                     let mut height = if header { 43.0_f32 } else { 40.0_f32 };
                     let cells: Vec<_> = values
                         .iter()
-                        .enumerate()
-                        .map(|(c, value)| {
-                            let editing = active == Some(r * cols + c);
-                            let mut inline = Inline::cell(
-                                if editing { "" } else { value },
-                                content_width,
-                                header,
-                            );
-                            let galley = if editing {
-                                ui.painter().layout(
-                                    value.clone(),
-                                    if header { bold(16.) } else { font(16.) },
-                                    TEXT,
-                                    content_width,
-                                )
-                            } else {
-                                ui.fonts_mut(|f| f.layout_job(std::mem::take(&mut inline.job)))
-                            };
+                        .map(|value| {
+                            let inline = Inline::cell(value, content_width, header);
+                            let galley = ui.fonts_mut(|f| f.layout_job(inline.job.clone()));
                             height = height.max(galley.size().y + 16.);
                             (inline, galley)
                         })
@@ -451,7 +436,7 @@ impl Cell<'_> {
             .with_max_x(cell.right() - MENU - 4.);
 
         let res = if let Some(id) = input {
-            let mut text = value.clone();
+            let mut text = inline.job.text.clone();
             let mut area = ui.new_child(UiBuilder::new().max_rect(inner));
             let hint = if header && value.is_empty() {
                 format!("Column {}", c + 1)
@@ -475,7 +460,8 @@ impl Cell<'_> {
                 .show(&mut area);
             if out.response.changed() {
                 let mut changed = table.clone();
-                changed.rows[r][c] = text;
+                let cursor = out.cursor_range.map_or(0, |r| r.primary.index);
+                changed.rows[r][c] = inline.edited(value, &text, cursor);
                 let block = Block::from_table(editor.doc.blocks[i].prefix.clone(), changed);
                 editor.doc.edit(i, block, pos);
                 editor.changed = true;
@@ -500,7 +486,8 @@ impl Cell<'_> {
                 .hover_pos()
                 .or(res.interact_pointer_pos())
                 .unwrap_or(cell.min);
-            let (at, link) = inline.hit(galley.cursor_from_pos(pointer - anchor.min).index);
+            let at = galley.cursor_from_pos(pointer - anchor.min).index;
+            let (_, link) = inline.hit(at);
             let link = link.filter(|_| anchor.contains(pointer));
             if res.hovered() {
                 ui.ctx().set_cursor_icon(if link.is_some() {

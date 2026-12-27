@@ -121,8 +121,11 @@ pub fn replace(file: &Path, bytes: &[u8], original: Option<&str>) -> io::Result<
 }
 
 // Move within the vault without overwriting an existing note, even on a case-insensitive disk.
-pub fn move_note(root: &Path, old: &str, new: Option<&str>) -> io::Result<()> {
+pub fn move_item(root: &Path, old: &str, new: Option<&str>, is_dir: bool) -> io::Result<()> {
     let src = checked(root, old)?;
+    if src.metadata()?.is_dir() != is_dir {
+        return Err(io::Error::other("The item has changed on disk."));
+    }
     let dst = if let Some(new) = new {
         checked(root, new)?
     } else {
@@ -131,12 +134,18 @@ pub fn move_note(root: &Path, old: &str, new: Option<&str>) -> io::Result<()> {
             return Err(io::Error::other("Unsafe trash directory"));
         }
         trash.join(format!(
-            "{}-{}.md",
+            "{}-{}",
             chrono::Local::now().format("%Y%m%d-%H%M%S-%f"),
-            title(old)
+            src.file_name().unwrap().to_string_lossy()
         ))
     };
     fs::create_dir_all(dst.parent().unwrap())?;
+    if is_dir {
+        if dst.try_exists()? || dst.is_symlink() {
+            return Err(io::Error::other("That name is already in use."));
+        }
+        return fs::rename(src, dst);
+    }
     fs::hard_link(&src, &dst)?;
     if let Err(e) = fs::remove_file(src) {
         let _ = fs::remove_file(dst);
@@ -195,14 +204,16 @@ pub fn seed(root: &Path) -> io::Result<()> {
 #[derive(Default)]
 pub struct Index {
     pub notes: BTreeMap<String, Entry>,
+    pub queries: BTreeSet<String>,
     pub folders: BTreeSet<String>,
     pub errors: usize,
     names: HashMap<String, Vec<String>>,
 }
 
 pub struct Entry {
+    pub properties: crate::properties::Properties,
     pub text: String,
-    pub folded: String,
+    pub search: crate::search::SearchText,
     pub links: Vec<(String, String)>,
 }
 
@@ -245,6 +256,8 @@ impl Index {
             if kind.is_dir() {
                 self.folders.insert(path.clone());
                 self.read_dir(root, &path);
+            } else if kind.is_file() && path.ends_with(".query") {
+                self.queries.insert(path);
             } else if kind.is_file() && path.to_ascii_lowercase().ends_with(".md") {
                 match fs::read_to_string(item.path()) {
                     Ok(body) => self.insert(&path, body),
@@ -287,7 +300,8 @@ impl Index {
         self.notes.insert(
             path.into(),
             Entry {
-                folded: text.to_lowercase(),
+                properties: crate::properties::Properties::split(&text).0,
+                search: crate::search::SearchText::new(path, &text),
                 text,
                 links,
             },
@@ -331,25 +345,6 @@ impl Index {
             title(path)
         }
     }
-    pub fn search(&self, query: &str) -> Vec<String> {
-        let q = query.trim().to_lowercase();
-        let mut hits = Vec::new();
-        for (path, entry) in &self.notes {
-            let name = path.to_lowercase();
-            let rank = if title(&name).starts_with(&q) {
-                0
-            } else if name.contains(&q) {
-                1
-            } else if entry.folded.contains(&q) {
-                2
-            } else {
-                continue;
-            };
-            hits.push((rank, path));
-        }
-        hits.sort_unstable();
-        hits.iter().map(|(_, p)| (*p).clone()).collect()
-    }
     pub fn backlinks(&self, current: &str) -> Vec<(String, String)> {
         self.notes
             .iter()
@@ -378,9 +373,9 @@ mod tests {
         assert!(replace(&file, b"wrong", Some("stale")).is_err());
         replace(&file, b"right", Some("Привет")).unwrap();
         create(r, "C.md", b"keep").unwrap();
-        assert!(move_note(r, "A/B.md", Some("C.md")).is_err());
-        move_note(r, "A/B.md", Some("D.md")).unwrap();
-        move_note(r, "D.md", None).unwrap();
+        assert!(move_item(r, "A/B.md", Some("C.md"), false).is_err());
+        move_item(r, "A/B.md", Some("D.md"), false).unwrap();
+        move_item(r, "D.md", None, false).unwrap();
         assert_eq!(Index::scan(r).notes.len(), 1);
         assert_eq!(fs::read_to_string(r.join("C.md")).unwrap(), "keep");
         assert_eq!(
@@ -404,7 +399,10 @@ mod tests {
         i.insert("A/Two.md", "[[note|one]] [[B/Note#abc]]".into());
         assert_eq!(i.resolve("A/Two.md", "note"), Some("A/Note.md"));
         assert_eq!(i.backlinks("B/Note.md").len(), 1);
-        assert_eq!(i.search("днЕВ"), ["A/Note.md"]);
-        assert_eq!(i.search("#idea"), ["A/Note.md"]);
+        for query in ["днЕВ", "#idea"] {
+            let hits = i.search(query);
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].path, "A/Note.md");
+        }
     }
 }

@@ -24,6 +24,12 @@ impl Graph {
         self.edges.clear();
         self.scale = 1.;
         self.pan = Vec2::ZERO;
+        // The global graph is still available after closing the last note tab.
+        let current = if full && current.is_empty() {
+            idx.notes.keys().next().map_or("", String::as_str)
+        } else {
+            current
+        };
         let Some(entry) = idx.notes.get(current) else {
             return;
         };

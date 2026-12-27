@@ -1,5 +1,7 @@
 use crate::table::Table;
 use std::{
+    collections::BTreeSet,
+    hash::{DefaultHasher, Hash, Hasher},
     ops::Range,
     sync::Arc,
     time::{Duration, Instant},
@@ -40,6 +42,8 @@ pub struct Block {
     pub text: String,
     // Preserve the original spelling of imported tables until the first edit.
     pub table: Option<Arc<Table>>,
+    // View state travels with the block through edits and moves, never into Markdown.
+    pub folded: bool,
 }
 
 impl Block {
@@ -69,6 +73,7 @@ impl Block {
             prefix: prefix.into(),
             text: text.into(),
             table: None,
+            folded: false,
         }
     }
     pub fn from_table(prefix: String, table: Table) -> Self {
@@ -76,6 +81,7 @@ impl Block {
             text: table.markdown(&prefix),
             prefix,
             table: Some(Arc::new(table)),
+            folded: false,
         }
     }
     pub fn indent(&self) -> &str {
@@ -123,6 +129,12 @@ impl Block {
     }
     pub fn label(&self) -> &str {
         self.reference().map_or(&self.text, |(body, _)| body)
+    }
+    fn fold_key(&self) -> u64 {
+        let mut h = DefaultHasher::new();
+        self.prefix.hash(&mut h);
+        self.text.hash(&mut h);
+        h.finish()
     }
     pub fn convert(&mut self, marker: &str) {
         let indent = self.indent().to_owned();
@@ -232,7 +244,8 @@ struct Change {
 
 pub struct Document {
     pub blocks: Vec<Block>,
-    crlf: bool,
+    pub crlf: bool,
+    pub properties: crate::properties::Properties,
     undo: Vec<Change>,
     redo: Vec<Change>,
     typing: Option<(usize, Instant)>,
@@ -265,6 +278,18 @@ impl Document {
         root..end
     }
 
+    pub fn block_at_line(&self, mut line: usize) -> Option<usize> {
+        line = line.checked_sub(self.properties.lines())?;
+        self.blocks.iter().position(|b| {
+            let lines = 1 + b.text.matches('\n').count();
+            if line < lines {
+                return true;
+            }
+            line -= lines;
+            false
+        })
+    }
+
     pub fn anchor(&self, fragment: &str) -> Option<usize> {
         if let Some(id) = fragment.strip_prefix('^') {
             self.blocks
@@ -275,6 +300,60 @@ impl Document {
             self.blocks.iter().position(|b| {
                 matches!(b.kind(), Kind::Heading(_)) && b.label().to_lowercase() == heading
             })
+        }
+    }
+
+    pub fn fold_end(&self, i: usize) -> usize {
+        let block = &self.blocks[i];
+        if block.text.is_empty() && block.prefix.trim().is_empty() {
+            return i + 1;
+        }
+        let end = self.subtree(i).end;
+        // A trailing newline alone doesn't make a heading expandable.
+        if self.blocks[i + 1..end]
+            .iter()
+            .any(|b| !b.text.is_empty() || !b.prefix.trim().is_empty())
+        {
+            end
+        } else {
+            i + 1
+        }
+    }
+
+    pub fn folds(&self) -> Vec<(usize, u64)> {
+        self.blocks
+            .iter()
+            .enumerate()
+            .filter(|(i, b)| b.folded && self.fold_end(*i) > i + 1)
+            .map(|(i, b)| (i, b.fold_key()))
+            .collect()
+    }
+
+    pub fn restore_folds(&mut self, folds: &[(usize, u64)]) {
+        if folds.is_empty() {
+            return;
+        }
+        // Source edits can shift lines. Match the nearest identical parent and
+        // never hide an unrelated section just because it took the same index.
+        let wanted: BTreeSet<_> = folds.iter().map(|&(_, key)| key).collect();
+        let mut parents: BTreeSet<_> = self
+            .blocks
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (b.fold_key(), i))
+            .filter(|(key, i)| wanted.contains(key) && self.fold_end(*i) > i + 1)
+            .collect();
+        for &(at, key) in folds {
+            let before = parents.range((key, 0)..(key, at)).next_back();
+            let after = parents.range((key, at)..=(key, usize::MAX)).next();
+            if let Some(&(_, i)) = after
+                .into_iter()
+                .chain(before)
+                .min_by_key(|(_, i)| i.abs_diff(at))
+            {
+                parents.remove(&(key, i));
+                self.blocks[i].folded = true;
+            }
         }
     }
 
@@ -294,6 +373,7 @@ impl Document {
     }
     pub fn new(s: &str) -> Self {
         let crlf = s.contains("\r\n") && s.matches('\n').count() == s.matches("\r\n").count();
+        let (properties, s) = crate::properties::Properties::split(s);
         let blocks = if crlf {
             parse(&s.replace("\r\n", "\n"))
         } else {
@@ -301,6 +381,7 @@ impl Document {
         };
         Self {
             blocks,
+            properties,
             crlf,
             undo: vec![],
             redo: vec![],
@@ -334,10 +415,9 @@ impl Document {
             s.push_str(&b.text);
         }
         if self.crlf {
-            s.replace('\n', "\r\n")
-        } else {
-            s
+            s = s.replace('\n', "\r\n");
         }
+        self.properties.join(&s, self.crlf)
     }
     fn apply(&mut self, change: Change, cursor: Caret) -> Change {
         let start = change.range.start;
@@ -395,8 +475,9 @@ impl Document {
     ) -> Caret {
         let mut b = self.blocks[i].clone();
         let cursor = Caret(i, selected.start);
-        let right = b.text.split_off(byte(&b.text, selected.end));
-        b.text.truncate(byte(&b.text, selected.start));
+        let inline = crate::inline::Inline::layout(b.kind(), b.label(), f32::INFINITY);
+        let right = inline.slice(b.label(), selected.end..inline.len());
+        b.text = inline.slice(b.label(), 0..selected.start) + &b.text[b.label().len()..];
         if child_indent.is_none() && b.text.is_empty() && right.is_empty() && !b.prefix.is_empty() {
             self.change(i..i + 1, vec![Block::default()], cursor);
             return Caret(i, 0);
@@ -405,6 +486,7 @@ impl Document {
             prefix: child_indent.unwrap_or_else(|| b.next_prefix()),
             text: right,
             table: None,
+            folded: false,
         };
         self.change(i..i + 1, vec![b, next], cursor);
         Caret(i + 1, 0)
@@ -412,16 +494,23 @@ impl Document {
     pub fn merge(&mut self, i: usize) -> Caret {
         let mut b = self.blocks[i - 1].clone();
         // A paragraph at the edge of a grid must never become part of its last cell.
-        if b.kind() == Kind::Table {
+        if matches!(
+            b.kind(),
+            Kind::Table | Kind::Image | Kind::Divider | Kind::Code
+        ) {
             if self.blocks[i] == Block::default() {
                 self.change(i..i + 1, vec![], Caret(i, 0));
             }
             return Caret(i - 1, b.text.chars().count());
         }
-        if self.blocks[i].kind() == Kind::Table && b != Block::default() {
+        if matches!(
+            self.blocks[i].kind(),
+            Kind::Table | Kind::Image | Kind::Divider | Kind::Code
+        ) && b != Block::default()
+        {
             return Caret(i, 0);
         }
-        let pos = b.text.chars().count();
+        let pos = crate::inline::Inline::layout(b.kind(), b.label(), f32::INFINITY).len();
         if b.text.is_empty() && b.prefix.is_empty() {
             b = self.blocks[i].clone();
         } else {
@@ -430,16 +519,17 @@ impl Document {
         self.change(i - 1..i + 1, vec![b], Caret(i, 0));
         Caret(i - 1, pos)
     }
-    pub fn move_to(&mut self, i: usize, to: usize) {
+    pub fn move_range(&mut self, from: Range<usize>, to: usize) {
+        let i = from.start;
         if i == to {
             return;
         }
-        let range = i.min(to)..i.max(to) + 1;
+        let range = i.min(to)..i.max(to) + from.len();
         let mut items = self.blocks[range.clone()].to_vec();
         if i < to {
-            items.rotate_left(1)
+            items.rotate_left(from.len())
         } else {
-            items.rotate_right(1)
+            items.rotate_right(from.len())
         }
         self.change(range, items, Caret(i, 0))
     }
@@ -466,7 +556,7 @@ mod tests {
         let mut d = Document::new("- [x] Зима☃️\n- last");
         d.split(0, 4..4, None);
         assert_eq!(d.markdown(), "- [x] Зима\n- [ ] ☃️\n- last");
-        d.move_to(1, 2);
+        d.move_range(1..2, 2);
         assert_eq!(d.markdown(), "- [x] Зима\n- last\n- [ ] ☃️");
         d.undo(false, Caret(1, 0));
         d.undo(false, Caret(1, 0));

@@ -3,16 +3,20 @@ mod document;
 mod editor;
 mod graph;
 mod inline;
+mod properties;
+mod queries;
+mod search;
 mod shell;
 mod style;
 mod table;
+mod tabs;
 mod vault;
 
 use editor::{Action, Editor};
 use eframe::egui::*;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs,
     path::PathBuf,
     sync::mpsc,
@@ -54,6 +58,9 @@ fn main() -> eframe::Result {
 struct Prefs {
     root: PathBuf,
     current: String,
+    tabs: Vec<String>,
+    closed_all: bool,
+    folds: BTreeMap<String, Vec<(usize, u64)>>,
     favorites: BTreeSet<String>,
     collapsed: BTreeSet<String>,
     hide_left: bool,
@@ -75,6 +82,7 @@ fn default_root() -> PathBuf {
 enum Dialog {
     Search,
     New,
+    Query,
     Folder,
     Rename,
     Delete,
@@ -91,18 +99,22 @@ struct App {
     tree: Vec<(String, bool)>,
     backlinks: Vec<(String, String)>,
     editor: Editor,
+    parked: HashMap<String, Editor>,
     original: String,
     words: usize,
     dirty: Option<Instant>,
     failed: bool,
     back: Vec<String>,
     forward: Vec<String>,
+    active_query: Option<queries::Query>,
     graph: bool,
     graph_view: graph::Graph,
     ai: Option<ai::Panel>,
     dialog: Option<Dialog>,
+    target: String,
+    target_dir: bool,
     query: String,
-    results: Vec<String>,
+    results: Vec<search::Hit>,
     choice: usize,
     first: bool,
     error: String,
@@ -152,16 +164,20 @@ impl App {
             tree: vec![],
             backlinks: vec![],
             editor: Editor::new(""),
+            parked: HashMap::new(),
             original: String::new(),
             dirty: None,
             failed: false,
             words: 0,
             back: vec![],
             forward: vec![],
+            active_query: None,
             graph: false,
             graph_view: graph::Graph::default(),
             ai: None,
             dialog: None,
+            target: String::new(),
+            target_dir: false,
             query: String::new(),
             results: vec![],
             choice: 0,
@@ -175,7 +191,8 @@ impl App {
         app.refresh(ctx);
         app
     }
-    fn persist(&self) {
+    fn persist(&mut self) {
+        self.remember_folds();
         if self.persist
             && fs::create_dir_all(config()).is_ok()
             && let Ok(json) = serde_json::to_vec(&self.prefs)
@@ -205,19 +222,34 @@ impl App {
             return;
         };
         self.scan = None;
+        let first_scan = self.idx.notes.is_empty();
         self.idx = idx;
         if self.idx.errors > 0 {
             self.error = format!("Skipped {} unreadable files or folders.", self.idx.errors);
         }
         let current = self.prefs.current.clone();
+        if first_scan && self.dirty.is_none() {
+            // The initial path is a preference, not a loaded editor to cache.
+            self.prefs.current.clear();
+        }
+        self.prefs
+            .tabs
+            .retain(|p| self.idx.notes.contains_key(p) || (p == &current && self.dirty.is_some()));
+        self.parked.retain(|p, _| self.idx.notes.contains_key(p));
         if self.dirty.is_none() {
             if let Some(entry) = self.idx.notes.get(&current) {
-                if self.original != entry.text || self.original.is_empty() {
+                if first_scan || self.original != entry.text {
                     self.load(current, entry.text.clone());
                 }
-            } else if let Some(path) = self.idx.notes.keys().next() {
+            } else if !self.prefs.closed_all
+                && let Some(path) = self
+                    .prefs
+                    .tabs
+                    .first()
+                    .or_else(|| self.idx.notes.keys().next())
+            {
                 self.load(path.clone(), self.idx.notes[path].text.clone());
-            } else {
+            } else if !self.prefs.current.is_empty() || self.idx.notes.is_empty() {
                 self.clear_note();
             }
         }
@@ -265,9 +297,35 @@ impl App {
             .rebuild(&self.idx, &self.prefs.current, self.graph, &self.backlinks);
     }
     fn load(&mut self, path: String, body: String) {
+        self.remember_folds();
+        let editor = self
+            .parked
+            .remove(&path)
+            .filter(|e| e.markdown() == body)
+            .unwrap_or_else(|| {
+                let mut editor = Editor::new(&body);
+                if let Some(folds) = self.prefs.folds.get(&path) {
+                    editor.doc.restore_folds(folds);
+                }
+                editor
+            });
+        let mut previous = std::mem::replace(&mut self.editor, editor);
+        if path != self.prefs.current && self.prefs.tabs.contains(&self.prefs.current) {
+            previous.park();
+            self.parked.insert(self.prefs.current.clone(), previous);
+        }
+        if !path.is_empty() {
+            self.prefs.closed_all = false;
+            if !self.prefs.tabs.contains(&path) {
+                self.prefs.tabs.push(path.clone());
+            }
+        }
         self.prefs.current = path;
-        self.editor = Editor::new(&body);
-        self.words = self.editor.doc.word_count();
+        self.words = if self.editor.source.is_some() {
+            document::Document::new(&body).word_count()
+        } else {
+            self.editor.doc.word_count()
+        };
         self.original = body;
         self.graph = false;
         self.failed = false;
@@ -318,6 +376,7 @@ impl App {
         let result = vault::checked(&self.prefs.root, path).and_then(fs::read_to_string);
         match result {
             Ok(body) => {
+                self.active_query = None;
                 if record && !self.prefs.current.is_empty() && path != self.prefs.current {
                     self.back.push(self.prefs.current.clone());
                     self.forward.clear();
@@ -326,7 +385,11 @@ impl App {
                 if self.idx.notes.get(path).is_none_or(|e| e.text != body) {
                     self.idx.insert(path, body.clone());
                 }
-                self.load(path.to_owned(), body);
+                if path != self.prefs.current || self.original != body {
+                    self.load(path.to_owned(), body);
+                } else {
+                    self.graph = false;
+                }
                 let mut dir = folder(path);
                 let mut expand = new;
                 while !dir.is_empty() {
@@ -347,6 +410,9 @@ impl App {
         }
     }
     fn history(&mut self, forward: bool) {
+        if self.active_query.take().is_some() {
+            return;
+        }
         if self.graph {
             self.toggle_graph();
             return;
@@ -371,7 +437,8 @@ impl App {
         }
     }
     fn toggle_graph(&mut self) {
-        if self.save() {
+        if !self.idx.notes.is_empty() && self.save() {
+            self.active_query = None;
             self.graph = !self.graph;
             self.connections();
         }
@@ -399,6 +466,8 @@ impl App {
                 root,
                 ..Prefs::default()
             };
+            self.active_query = None;
+            self.parked.clear();
             self.clear_note();
             self.back.clear();
             self.forward.clear();
@@ -445,8 +514,11 @@ impl App {
             }
         }
         if let Some((_, fragment)) = link.split('|').next().unwrap().split_once('#') {
+            if self.editor.source.is_some() {
+                self.editor.toggle_source();
+            }
             if let Some(i) = self.editor.doc.anchor(fragment) {
-                self.editor.jump = Some(i);
+                self.editor.jump_to(i);
                 ctx.request_repaint();
             } else {
                 self.error = format!("Could not find {fragment} in this note.");
@@ -457,12 +529,15 @@ impl App {
         self.dialog = Some(kind);
         self.first = true;
         self.choice = 0;
-        let basename = self
-            .prefs
-            .current
-            .rsplit_once('.')
-            .map_or("", |(name, _)| name);
+        self.target = if matches!(kind, Dialog::Rename | Dialog::Delete) && !initial.is_empty() {
+            initial.to_owned()
+        } else {
+            self.prefs.current.clone()
+        };
+        self.target_dir = self.idx.folders.contains(&self.target);
+        let basename = self.target.rsplit_once('.').map_or("", |(name, _)| name);
         self.query = match kind {
+            Dialog::Rename if self.target_dir => self.target.rsplit('/').next().unwrap().into(),
             Dialog::Rename => basename.into(),
             Dialog::Copy => format!("{basename} copy"),
             _ => initial.into(),
@@ -484,19 +559,25 @@ impl App {
         }
         let current = self.prefs.current.clone();
         if kind == Dialog::Search
-            && let Some(path) = self.results.get(self.choice).cloned()
+            && let Some(hit) = self.results.get(self.choice).cloned()
         {
-            if !self.open(&path, true) {
+            if !self.open(&hit.path, true) {
                 return false;
             }
-            let query = self.query.trim().to_lowercase();
-            if !query.is_empty() && !path.to_lowercase().contains(&query) {
-                self.editor.jump = self
-                    .editor
-                    .doc
-                    .blocks
-                    .iter()
-                    .position(|b| b.text.to_lowercase().contains(&query));
+            // The note may have changed since the search dialog opened.
+            let markdown = self.editor.markdown();
+            let line = if markdown == self.original {
+                self.idx.notes[&hit.path].search.matching_line(&self.query)
+            } else {
+                search::SearchText::new(&hit.path, &markdown).matching_line(&self.query)
+            };
+            if let Some(line) = line {
+                if self.editor.source.is_some() {
+                    self.editor.toggle_source();
+                }
+                if let Some(i) = self.editor.doc.block_at_line(line) {
+                    self.editor.jump_to(i);
+                }
             }
             return true;
         }
@@ -519,54 +600,55 @@ impl App {
             }
         }
         let result = (|| -> std::io::Result<()> {
-            if kind == Dialog::Folder {
-                vault::create_folder(&self.prefs.root, self.query.trim())?;
-            } else if kind == Dialog::Delete {
-                vault::move_note(&self.prefs.root, &current, None)?;
-                self.idx.remove(&current);
-                self.prefs.favorites.remove(&current);
-                self.back.retain(|p| p != &current);
-                self.forward.clear();
-                self.clear_note();
-                if let Some(next) = self
-                    .back
-                    .pop()
-                    .or_else(|| self.idx.notes.keys().next().cloned())
-                {
-                    self.open(&next, false);
+            if kind == Dialog::Query {
+                self.create_query()?;
+            } else if kind == Dialog::Folder {
+                let name = self.query.trim();
+                vault::create_folder(&self.prefs.root, name)?;
+                let mut dir = folder(name);
+                while !dir.is_empty() {
+                    self.prefs.collapsed.remove(dir);
+                    dir = folder(dir);
                 }
-                self.rebuild();
+            } else if matches!(kind, Dialog::Rename | Dialog::Delete) {
+                let new = if kind == Dialog::Delete {
+                    None
+                } else if self.target_dir {
+                    let name = self.query.trim();
+                    if name.contains('/') {
+                        return Err(std::io::Error::other(
+                            "Enter a folder name without slashes.",
+                        ));
+                    }
+                    let prefix = self.target.rsplit_once('/').map_or("", |(dir, _)| dir);
+                    Some(if prefix.is_empty() {
+                        name.into()
+                    } else {
+                        format!("{prefix}/{name}")
+                    })
+                } else {
+                    Some(if self.idx.queries.contains(&self.target) {
+                        queries::query_path(&self.query)?
+                    } else {
+                        vault::note_path(&self.query)?
+                    })
+                };
+                self.move_item(new.as_deref())?;
             } else {
                 let name = vault::note_path(&self.query)?;
-                if kind == Dialog::Rename {
-                    if name == current {
-                        return Ok(());
-                    }
-                    vault::move_note(&self.prefs.root, &current, Some(&name))?;
-                    self.idx.remove(&current);
-                    if self.prefs.favorites.remove(&current) {
-                        self.prefs.favorites.insert(name.clone());
-                    }
-                    for p in self.back.iter_mut().chain(&mut self.forward) {
-                        if p == &current {
-                            *p = name.clone()
-                        }
-                    }
+                let content = if kind == Dialog::Copy {
+                    self.editor.markdown()
                 } else {
-                    let content = if kind == Dialog::Copy {
-                        self.editor.markdown()
-                    } else {
-                        String::new()
-                    };
-                    vault::create(&self.prefs.root, &name, content.as_bytes())?;
-                    if kind == Dialog::Copy {
-                        self.failed = false;
-                        self.dirty = None;
-                        self.editor.changed = false;
-                        self.error.clear();
-                    }
+                    String::new()
+                };
+                vault::create(&self.prefs.root, &name, content.as_bytes())?;
+                if kind == Dialog::Copy {
+                    self.failed = false;
+                    self.dirty = None;
+                    self.editor.changed = false;
+                    self.error.clear();
                 }
-                if !self.open(&name, kind != Dialog::Rename) {
+                if !self.open(&name, true) {
                     return Err(std::io::Error::other(self.error.clone()));
                 }
             }
@@ -582,12 +664,117 @@ impl App {
         true
     }
 
+    fn move_item(&mut self, new: Option<&str>) -> std::io::Result<()> {
+        let old = self.target.clone();
+        if new == Some(&old) {
+            return Ok(());
+        }
+        vault::move_item(&self.prefs.root, &old, new, self.target_dir)?;
+        let prefix = format!("{old}/");
+        let matches = |p: &str| p == old || (self.target_dir && p.starts_with(&prefix));
+        let renamed = |p: &str, name: &str| format!("{name}{}", &p[old.len()..]);
+        let active = matches(&self.prefs.current);
+        for path in self.idx.queries.clone().into_iter().filter(|p| matches(p)) {
+            self.idx.queries.remove(&path);
+            if let Some(name) = new {
+                self.idx.queries.insert(renamed(&path, name));
+            }
+            if let Some(q) = &mut self.active_query
+                && q.path == path
+            {
+                if let Some(name) = new {
+                    q.path = renamed(&path, name);
+                } else {
+                    self.active_query = None;
+                }
+            }
+        }
+        if self.target_dir {
+            for dir in self.idx.folders.clone().into_iter().filter(|p| matches(p)) {
+                self.idx.folders.remove(&dir);
+                let collapsed = self.prefs.collapsed.remove(&dir);
+                if let Some(name) = new {
+                    let dest = renamed(&dir, name);
+                    if collapsed {
+                        self.prefs.collapsed.insert(dest.clone());
+                    }
+                    self.idx.folders.insert(dest);
+                }
+            }
+        }
+        let paths: Vec<_> = self
+            .idx
+            .notes
+            .keys()
+            .filter(|p| matches(p))
+            .cloned()
+            .collect();
+        for path in paths {
+            let favorite = self.prefs.favorites.remove(&path);
+            let folds = self.prefs.folds.remove(&path);
+            let editor = self.parked.remove(&path);
+            if let Some(name) = new {
+                let dest = renamed(&path, name);
+                let body = std::mem::take(&mut self.idx.notes.get_mut(&path).unwrap().text);
+                self.idx.insert(&dest, body);
+                if favorite {
+                    self.prefs.favorites.insert(dest.clone());
+                }
+                if let Some(folds) = folds {
+                    self.prefs.folds.insert(dest.clone(), folds);
+                }
+                if let Some(editor) = editor {
+                    self.parked.insert(dest, editor);
+                }
+            }
+            self.idx.remove(&path);
+        }
+        for list in [&mut self.back, &mut self.forward, &mut self.prefs.tabs] {
+            list.retain_mut(|p| {
+                if !matches(p) {
+                    return true;
+                }
+                if let Some(name) = new {
+                    *p = renamed(p, name);
+                    true
+                } else {
+                    // Leave the active tab for forget_tab to select its neighbor.
+                    *p == self.prefs.current
+                }
+            });
+        }
+        if active {
+            if let Some(name) = new {
+                self.prefs.current = renamed(&self.prefs.current, name);
+            } else {
+                self.forget_tab(&self.prefs.current.clone());
+                if self.prefs.current.is_empty()
+                    && let Some(next) = self.idx.notes.keys().next().cloned()
+                {
+                    self.open(&next, false);
+                }
+            }
+        }
+        self.rebuild();
+        Ok(())
+    }
+
     fn shortcuts(&mut self, ctx: &Context) {
         if self.dialog.is_some() || self.ai.is_some() {
             return;
         }
         let cmd = |k| ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, k));
-        if cmd(Key::Comma) {
+        if self.tab_shortcuts(ctx) {
+            return;
+        }
+        if !self.graph
+            && self.active_query.is_none()
+            && self.editor.source.is_none()
+            && !self.prefs.current.is_empty()
+            && ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::ALT, Key::F))
+        {
+            self.editor.toggle_fold(self.editor.caret.0);
+        } else if cmd(Key::Comma) {
             self.ai = Some(ai::Panel::settings());
         } else if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::N)) {
             self.prompt(Dialog::Folder, "");
@@ -613,7 +800,7 @@ impl App {
             if self.save() {
                 self.refresh(ctx)
             }
-        } else if !self.prefs.current.is_empty() && !self.graph {
+        } else if !self.prefs.current.is_empty() && !self.graph && self.active_query.is_none() {
             if cmd(Key::Slash) {
                 self.editor.toggle_source();
             } else if self.editor.source.is_none() {
