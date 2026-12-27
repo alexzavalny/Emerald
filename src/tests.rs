@@ -319,9 +319,8 @@ fn image_import_and_reopen() {
         t.app.update(ctx, &mut eframe::Frame::_new_kittest())
     });
     let meshes = t.ctx.tessellate(out.shapes, out.pixels_per_point);
-    let ui_textures = [TextureId::default(), t.app.logo.id()];
     assert!(meshes.iter().any(|p| {
-        matches!(&p.primitive, epaint::Primitive::Mesh(m) if !ui_textures.contains(&m.texture_id))
+        matches!(&p.primitive, epaint::Primitive::Mesh(m) if m.texture_id != TextureId::default())
     }));
 }
 
@@ -361,4 +360,372 @@ fn image_command_requests_picker_without_changing_note() {
     }
     assert!(matches!(action,Some(Action::PickImage(range)) if range== (0..1)));
     assert_eq!(editor.markdown(), "/image");
+}
+
+#[test]
+fn outline_ranges_and_navigation() {
+    let source = "intro\n# A\ntext\n## B\n### C\n- task\n  child\n\n    nested\n- peer\n## D\n```\n# code\n```\n# E";
+    let mut e = Editor::new(source);
+    e.zoom_in(1);
+    assert_eq!(e.visible_blocks(), 1..12);
+    e.zoom_in(3);
+    assert_eq!(e.visible_blocks(), 3..10);
+    e.zoom_in(5);
+    assert_eq!(e.visible_blocks(), 5..9);
+    e.zoom_in(8);
+    assert_eq!(e.visible_blocks(), 8..9);
+    e.zoom_out();
+    assert_eq!(e.visible_blocks(), 5..9);
+    e.toggle_source();
+    assert_eq!(e.visible_blocks(), 0..13);
+    assert_eq!(e.markdown(), source);
+    assert!(!e.changed);
+}
+
+#[test]
+fn zoom_edit_and_return() {
+    let root = tempfile::tempdir().unwrap();
+    let source = "before\n# Heading\nleaf\n# Next";
+    vault::create(root.path(), "Outline.md", source.as_bytes()).unwrap();
+    let mut t = UiTest::open(root.path());
+    assert!(t.app.open("Outline.md", true));
+    let zoom = Modifiers::COMMAND | Modifiers::ALT;
+    t.app.editor.caret = document::Caret(1, 7);
+    t.key(Key::ArrowRight, zoom);
+    assert_eq!(t.app.editor.visible_blocks(), 1..3);
+    t.key(Key::ArrowRight, Modifiers::NONE);
+    t.key(Key::ArrowRight, zoom);
+    assert_eq!(t.app.editor.visible_blocks(), 2..3);
+    t.key(Key::Backspace, Modifiers::NONE);
+    t.key(Key::ArrowUp, Modifiers::SHIFT | Modifiers::COMMAND);
+    assert_eq!(t.app.editor.markdown(), source);
+    t.key(Key::End, Modifiers::NONE);
+    t.key(Key::Delete, Modifiers::NONE);
+    assert_eq!(t.app.editor.markdown(), source);
+    t.key(Key::Enter, Modifiers::NONE);
+    t.type_text("child");
+    assert_eq!(
+        t.app.editor.markdown(),
+        "before\n# Heading\nleaf\n  child\n# Next"
+    );
+    assert_eq!(t.app.editor.visible_blocks(), 2..4);
+    t.key(Key::ArrowLeft, zoom);
+    assert_eq!(t.app.editor.visible_blocks(), 1..4);
+    t.key(Key::ArrowLeft, zoom);
+    assert_eq!(t.app.editor.visible_blocks(), 0..5);
+}
+
+#[test]
+fn ai_settings_and_slash_command_keep_credentials_out_of_notes() {
+    let root = tempfile::tempdir().unwrap();
+    vault::create(root.path(), "Ideas.md", b"Original").unwrap();
+    let mut t = UiTest::open(root.path());
+    t.key(Key::Comma, Modifiers::COMMAND);
+    assert!(t.app.ai.is_some());
+    t.type_text("fake-key");
+    t.key(Key::Escape, Modifiers::NONE);
+    assert!(t.app.ai.is_none());
+    assert_eq!(t.app.editor.markdown(), "Original");
+    t.key(Key::N, Modifiers::COMMAND);
+    t.type_text("Draft");
+    t.key(Key::Enter, Modifiers::NONE);
+    t.type_text("/ai");
+    t.key(Key::Enter, Modifiers::NONE);
+    assert!(t.app.ai.is_some());
+    t.type_text("fake-key");
+    assert_eq!(t.app.editor.markdown(), "");
+}
+
+#[test]
+fn generated_markdown_is_one_edit() {
+    let mut e = Editor::new("# Plan\nNext");
+    e.insert_generated(0, "- [ ] One\n- Two");
+    assert_eq!(e.markdown(), "# Plan\n- [ ] One\n- Two\nNext");
+    e.undo(false);
+    assert_eq!(e.markdown(), "# Plan\nNext");
+    let mut e = Editor::new("Root\nNext");
+    e.zoom_in(0);
+    e.insert_generated(0, "First\nSecond");
+    assert_eq!(e.markdown(), "Root\n  First\n  Second\nNext");
+    assert_eq!(e.visible_blocks(), 0..3);
+    let mut e = Editor::new("  - ");
+    e.insert_generated(0, "Idea");
+    assert_eq!(e.markdown(), "  - Idea");
+}
+
+#[test]
+fn markdown_tables_round_trip_without_touching_other_blocks() {
+    use document::{Document, Kind};
+    let text = "Before\r\n  City | Food | Price \r\n  :-- | :-: | ----:\r\n  Rīga | Tea \\| coffee | €2\r\n  Oslo | [[Food|Lunch]] | €8\r\nAfter\r\n";
+    let doc = Document::new(text);
+    assert_eq!(doc.markdown(), text);
+    assert_eq!(doc.blocks.len(), 4);
+    let b = &doc.blocks[1];
+    assert_eq!(b.kind(), Kind::Table);
+    assert_eq!(b.indent(), "  ");
+    let t = b.table.as_ref().unwrap();
+    assert_eq!(t.delimiters, [":--", ":-:", "----:"]);
+    assert_eq!(t.rows[1], ["Rīga", "Tea | coffee", "€2"]);
+    assert_eq!(t.rows[2][1], "[[Food|Lunch]]");
+    let canonical = format!("  {}", t.markdown("  "));
+    assert_eq!(Document::new(&canonical).blocks[0].table, b.table);
+    assert_eq!(
+        Document::new(&format!("{canonical}\n{canonical}"))
+            .blocks
+            .len(),
+        2
+    );
+    for other in [
+        "a | b\n---\ntext",
+        "| a | b |\n| :--: | nope |",
+        "| a | b |\n| -- |",
+        "before [[A|alias]]\n---",
+        "```md\n| a | b |\n| --- | --- |\n```",
+    ] {
+        let doc = Document::new(other);
+        assert!(doc.blocks.iter().all(|b| b.kind() != Kind::Table));
+        assert_eq!(doc.markdown(), other);
+    }
+    let mut t = table::Table::blank();
+    t.rows[1] = vec![r"a\|b".into(), r"\\share".into(), "字 | ☀".into()];
+    assert_eq!(
+        *Document::new(&t.markdown("")).blocks[0]
+            .table
+            .as_ref()
+            .unwrap()
+            .as_ref(),
+        t
+    );
+}
+
+#[test]
+fn table_command_keyboard_undo_exit_and_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    vault::create(dir.path(), "A.md", b"").unwrap();
+    let mut t = UiTest::open(dir.path());
+    t.type_text("/table");
+    t.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(t.app.editor.doc.word_count(), 0);
+    t.type_text("First ");
+    t.type_text("name");
+    t.key(Key::Tab, Modifiers::NONE);
+    t.type_text("City");
+    t.key(Key::Enter, Modifiers::NONE);
+    t.type_text("Rīga");
+    t.key(Key::Tab, Modifiers::SHIFT);
+    t.type_text("Anna");
+    t.key(Key::Enter, Modifiers::NONE);
+    t.type_text("Tom | Tim");
+    t.key(Key::Z, Modifiers::COMMAND);
+    let table = t.app.editor.doc.blocks[0].table.as_ref().unwrap();
+    assert_eq!(table.rows[0], ["First name", "City", ""]);
+    assert_eq!(table.rows[1], ["Anna", "Rīga", ""]);
+    assert_eq!(table.rows[2][0], "");
+    t.key(Key::Z, Modifiers::COMMAND | Modifiers::SHIFT);
+    t.key(Key::Tab, Modifiers::NONE);
+    t.key(Key::Tab, Modifiers::NONE);
+    t.key(Key::Tab, Modifiers::NONE);
+    t.type_text("New row");
+    t.key(Key::Enter, Modifiers::COMMAND);
+    t.type_text("After");
+    let expected = "| First name | City |  |\n| --- | --- | --- |\n| Anna | Rīga |  |\n| Tom \\| Tim |  |  |\n| New row |  |  |\nAfter";
+    assert_eq!(t.app.editor.markdown(), expected);
+    t.key(Key::S, Modifiers::COMMAND);
+    let mut t = UiTest::open(dir.path());
+    assert_eq!(t.app.editor.markdown(), expected);
+    assert_eq!(t.app.editor.doc.blocks.len(), 2);
+    assert_eq!(t.app.words, 11);
+    t.key(Key::Slash, Modifiers::COMMAND);
+    assert_eq!(t.app.editor.source.as_deref(), Some(expected));
+    t.key(Key::Slash, Modifiers::COMMAND);
+    assert_eq!(
+        t.app.editor.doc.blocks[0].table.as_ref().unwrap().rows[2][0],
+        "Tom | Tim"
+    );
+}
+
+#[test]
+fn table_paste_grows_cells_in_one_edit_and_preserves_links() {
+    let dir = tempfile::tempdir().unwrap();
+    vault::create(dir.path(), "A.md", b"").unwrap();
+    vault::create(dir.path(), "B.md", b"Note").unwrap();
+    let mut t = UiTest::open(dir.path());
+    t.frame(vec![Event::Paste("Name\tCount\r\nTea\t2\r\n".into())]);
+    t.frame(vec![]);
+    let before = "| Name | Count |\n| --- | --- |\n| Tea | 2 |";
+    assert_eq!(t.app.editor.markdown(), before);
+    t.key(Key::Tab, Modifiers::NONE);
+    t.key(Key::Enter, Modifiers::NONE);
+    t.frame(vec![Event::Paste("4\t[[B|Source]]\n9\t✓".into())]);
+    t.frame(vec![]);
+    let expected =
+        "| Name | Count |  |\n| --- | --- | --- |\n| Tea | 4 | [[B\\|Source]] |\n|  | 9 | ✓ |";
+    assert_eq!(t.app.editor.markdown(), expected);
+    t.key(Key::Z, Modifiers::COMMAND);
+    assert_eq!(t.app.editor.markdown(), before);
+    t.key(Key::Z, Modifiers::COMMAND | Modifiers::SHIFT);
+    assert_eq!(t.app.editor.markdown(), expected);
+    t.key(Key::S, Modifiers::COMMAND);
+    assert_eq!(t.app.idx.backlinks("B.md").len(), 1);
+    let mut t = UiTest::open(dir.path());
+    t.click(pos2(780., 210.));
+    assert_eq!(t.app.prefs.current, "B.md");
+}
+
+#[test]
+fn table_mouse_edit_resize_and_menu() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = "| Name | Cost |\n| --- | ---: |\n| Tea | 2 |";
+    vault::create(dir.path(), "A.md", source.as_bytes()).unwrap();
+    let mut t = UiTest::open(dir.path());
+    t.click(pos2(324., 250.));
+    t.type_text("Bread");
+    t.click(pos2(401., 288.));
+    t.type_text("Description");
+    assert_eq!(
+        t.app.editor.markdown(),
+        "| Name | Cost | Description |\n| --- | ---: | --- |\n| Tea | 2 |  |\n| Bread |  |  |"
+    );
+    t.click(pos2(401., 209.));
+    t.key(Key::A, Modifiers::COMMAND);
+    t.type_text("Coffee");
+    t.click(pos2(504., 209.));
+    t.frame(vec![]);
+    t.click(pos2(649., 245.));
+    assert!(!Popup::is_any_open(&t.ctx));
+    assert_eq!(
+        t.app.editor.doc.blocks[0]
+            .table
+            .as_ref()
+            .unwrap()
+            .delimiters[0],
+        ":---:"
+    );
+    t.click(pos2(504., 209.));
+    t.frame(vec![]);
+    t.click(pos2(608., 421.));
+    assert!(!Popup::is_any_open(&t.ctx));
+    assert!(!t.app.editor.markdown().contains("Coffee"));
+    t.key(Key::Z, Modifiers::COMMAND);
+    assert!(t.app.editor.markdown().contains("Coffee"));
+}
+
+#[test]
+fn table_paste_and_neighboring_blocks() {
+    let dir = tempfile::tempdir().unwrap();
+    vault::create(dir.path(), "A.md", b"").unwrap();
+    let mut t = UiTest::open(dir.path());
+    let source = "Before\n| One |\n| --- |\n| A |\nAfter";
+    t.frame(vec![Event::Paste(source.into())]);
+    t.frame(vec![]);
+    assert_eq!(t.app.editor.doc.blocks.len(), 3);
+    t.key(Key::Home, Modifiers::NONE);
+    t.key(Key::Backspace, Modifiers::NONE);
+    assert_eq!(t.app.editor.markdown(), source);
+    t.key(Key::ArrowUp, Modifiers::COMMAND | Modifiers::SHIFT);
+    assert_eq!(
+        t.app.editor.markdown(),
+        "| One |\n| --- |\n| A |\nBefore\nAfter"
+    );
+    t.key(Key::Z, Modifiers::COMMAND);
+    assert_eq!(t.app.editor.markdown(), source);
+    t.app.editor.zoom_in(1);
+    t.frame(vec![]);
+    assert_eq!(t.app.editor.visible_blocks(), 1..2);
+}
+
+#[test]
+fn table_one_click_and_wide_keyboard_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    vault::create(dir.path(), "A.md", b"").unwrap();
+    let mut t = UiTest::open(dir.path());
+    t.click(pos2(937., 151.));
+    assert_eq!(t.app.editor.doc.blocks[0].kind(), document::Kind::Table);
+    t.frame(vec![Event::Paste("A\tB\tC\tD\tE\tF\tG\tH\tI\tJ".into())]);
+    t.frame(vec![]);
+    for _ in 0..9 {
+        t.key(Key::Tab, Modifiers::NONE);
+    }
+    let focused = t.ctx.memory(|m| m.focused()).unwrap();
+    let last = t.ctx.read_response(focused).unwrap().rect;
+    assert!(last.left() > 790. && last.right() <= 980., "{last:?}");
+    t.frame(vec![
+        Event::Text("Last".into()),
+        Event::Key {
+            key: Key::Tab,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        },
+        Event::Text("First".into()),
+    ]);
+    for _ in 0..4 {
+        t.frame(vec![]);
+    }
+    let table = t.app.editor.doc.blocks[0].table.as_ref().unwrap();
+    assert_eq!(table.rows[0][9], "Last");
+    assert_eq!(table.rows[1][0], "First");
+    t.click(pos2(350., 250.));
+    t.type_text("Visible");
+    assert_eq!(
+        t.app.editor.doc.blocks[0].table.as_ref().unwrap().rows[2][0],
+        "Visible"
+    );
+}
+
+#[test]
+fn table_from_block_menu_preserves_paragraph_and_undo() {
+    let dir = tempfile::tempdir().unwrap();
+    vault::create(dir.path(), "A.md", b"Before\nAfter").unwrap();
+    let mut t = UiTest::open(dir.path());
+    t.click(pos2(275., 152.));
+    t.frame(vec![]);
+    t.click(pos2(336., 429.));
+    assert_eq!(t.app.editor.doc.blocks.len(), 3);
+    assert_eq!(t.app.editor.doc.blocks[1].kind(), document::Kind::Table);
+    t.type_text("Header");
+    t.key(Key::Enter, Modifiers::COMMAND);
+    t.type_text("New text");
+    assert!(t.app.editor.markdown().starts_with("Before\n| Header |"));
+    assert!(t.app.editor.markdown().ends_with("\nNew text\nAfter"));
+    for _ in 0..4 {
+        t.key(Key::Z, Modifiers::COMMAND);
+    }
+    assert_eq!(t.app.editor.markdown(), "Before\nAfter");
+}
+
+#[test]
+fn table_right_click_column_removal_closes_menu() {
+    let dir = tempfile::tempdir().unwrap();
+    vault::create(
+        dir.path(),
+        "A.md",
+        b"| A | B | C | D |\n| --- | --- | --- | --- |\n| a | b | c | d |\n| 1 | 2 | 3 | 4 |",
+    )
+    .unwrap();
+    let mut t = UiTest::open(dir.path());
+    let pos = pos2(888., 212.);
+    t.frame(vec![Event::PointerMoved(pos)]);
+    for pressed in [true, false] {
+        t.frame(vec![Event::PointerButton {
+            pos,
+            button: PointerButton::Secondary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        }]);
+    }
+    t.frame(vec![]);
+    assert!(Popup::is_any_open(&t.ctx));
+    t.click(pos2(1050., 451.));
+    assert_eq!(
+        t.app.editor.doc.blocks[0].table.as_ref().unwrap().columns(),
+        3
+    );
+    assert!(!Popup::is_any_open(&t.ctx));
+    t.key(Key::Z, Modifiers::COMMAND);
+    assert_eq!(
+        t.app.editor.doc.blocks[0].table.as_ref().unwrap().columns(),
+        4
+    );
 }

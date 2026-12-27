@@ -1,7 +1,10 @@
+mod grid;
+
 use crate::{
     document::*,
     inline::{Inline, typography},
     style::*,
+    table::Table,
     vault::{self, Index},
 };
 use eframe::egui::{
@@ -18,6 +21,7 @@ use std::{
 };
 
 pub enum Action {
+    Generate(usize),
     Link(String),
     Rename,
     PickImage(Range<usize>),
@@ -31,6 +35,7 @@ pub struct Editor {
     pub caret: Caret,
     focus: Option<Caret>,
     active: Option<usize>,
+    cell_cursor: Option<usize>,
     pending: Vec<Event>,
     heights: Vec<f32>,
     width: f32,
@@ -40,6 +45,8 @@ pub struct Editor {
     choice: usize,
     dismissed: bool,
     serial: u64,
+    zoom: Vec<usize>,
+    reset_scroll: bool,
 }
 
 fn select(ctx: &Context, id: Id, range: Range<usize>) {
@@ -108,6 +115,7 @@ impl Editor {
             caret: Caret(0, 0),
             focus: body.is_empty().then_some(Caret(0, 0)),
             active: None,
+            cell_cursor: None,
             pending: vec![],
             heights: vec![],
             width: 0.,
@@ -117,12 +125,84 @@ impl Editor {
             choice: 0,
             dismissed: false,
             serial: 0,
+            zoom: vec![],
+            reset_scroll: false,
         }
     }
     pub fn markdown(&self) -> String {
         self.source.clone().unwrap_or_else(|| self.doc.markdown())
     }
+    pub fn visible_blocks(&self) -> Range<usize> {
+        self.zoom
+            .last()
+            .map_or(0..self.doc.blocks.len(), |&i| self.doc.subtree(i))
+    }
+
+    fn set_depth(&mut self, depth: usize) {
+        self.zoom.truncate(depth);
+        self.active = None;
+        self.focus = None;
+        self.dragging = None;
+        self.jump = None;
+        self.heights.clear();
+        self.reset_scroll = true;
+        self.caret = Caret(self.zoom.last().copied().unwrap_or(0), 0);
+    }
+
+    pub fn zoom_in(&mut self, i: usize) {
+        if self.zoom.last() != Some(&i) && self.visible_blocks().contains(&i) {
+            self.zoom.push(i);
+            self.set_depth(self.zoom.len());
+        }
+    }
+
+    pub fn zoom_at_caret(&mut self) {
+        let pos = self.caret;
+        self.zoom_in(pos.0);
+        if self.zoom.last() == Some(&pos.0) {
+            self.focus(pos);
+        }
+    }
+
+    pub fn zoom_out(&mut self) {
+        if let Some(&i) = self.zoom.last() {
+            self.set_depth(self.zoom.len() - 1);
+            self.jump = Some(i);
+            self.caret = Caret(i, 0);
+        }
+    }
+
+    fn child_indent(&self) -> String {
+        let Some(&i) = self.zoom.last() else {
+            return String::new();
+        };
+        let b = &self.doc.blocks[i];
+        if matches!(b.kind(), Kind::Heading(_)) {
+            b.indent().into()
+        } else {
+            format!("{}  ", b.indent())
+        }
+    }
+
+    fn insert_blank(&mut self, at: usize) {
+        let block = Block {
+            prefix: self.child_indent(),
+            ..Default::default()
+        };
+        self.doc.change(at..at, vec![block], self.caret);
+        self.modified(Caret(at, 0));
+    }
+
+    fn display_kind(&self, i: usize) -> Kind {
+        match self.doc.blocks[i].kind() {
+            kind @ (Kind::Code | Kind::Image | Kind::Divider | Kind::Table) => kind,
+            _ if self.zoom.last() == Some(&i) => Kind::Heading(1),
+            kind => kind,
+        }
+    }
+
     pub fn toggle_source(&mut self) {
+        self.zoom.clear();
         if let Some(src) = self.source.take() {
             if self.doc.markdown() != src {
                 self.doc = Document::new(&src);
@@ -138,7 +218,13 @@ impl Editor {
     }
     fn focus(&mut self, pos: Caret) {
         let i = pos.0.min(self.doc.blocks.len() - 1);
-        self.caret = Caret(i, pos.1.min(self.doc.blocks[i].text.chars().count()));
+        let block = &self.doc.blocks[i];
+        let last = block.table.as_ref().map_or_else(
+            || block.text.chars().count(),
+            |t| t.rows.len() * t.columns() - 1,
+        );
+        self.caret = Caret(i, pos.1.min(last));
+        self.cell_cursor = None;
         self.focus = Some(self.caret);
         self.active = None;
         self.dismissed = false;
@@ -154,6 +240,20 @@ impl Editor {
         }
     }
     fn convert(&mut self, i: usize, marker: &str, slash: bool) {
+        if marker == "table" {
+            let b = &self.doc.blocks[i];
+            let replace = slash || b.text.is_empty();
+            let at = if replace { i } else { i + 1 };
+            let indent = if !replace && self.zoom.last() == Some(&i) {
+                self.child_indent()
+            } else {
+                b.indent().to_owned()
+            };
+            let block = Block::from_table(indent, Table::blank());
+            self.doc.change(at..i + 1, vec![block], self.caret);
+            self.modified(Caret(at, 0));
+            return;
+        }
         if marker == "![" {
             let b = &self.doc.blocks[i];
             let replace = slash || b.text.is_empty() || b.kind() == Kind::Image;
@@ -193,6 +293,43 @@ impl Editor {
         });
     }
 
+    pub fn insert_generated(&mut self, i: usize, output: &str) {
+        let block = &self.doc.blocks[i];
+        let replace = block.text.is_empty();
+        let start = if replace {
+            i
+        } else if matches!(block.kind(), Kind::Heading(_)) {
+            i + 1
+        } else {
+            self.doc.subtree(i).end
+        };
+        let root = self.zoom.last() == Some(&i);
+        let indent = if root && !replace {
+            self.child_indent()
+        } else {
+            block.indent().to_owned()
+        };
+        let mut blocks = parse(output.trim());
+        for b in &mut blocks {
+            b.prefix.insert_str(0, &indent);
+            if let Some(table) = &b.table {
+                b.text = table.markdown(&b.prefix);
+            }
+        }
+        if replace && !block.prefix.trim().is_empty() && blocks[0].kind() == Kind::Text {
+            blocks[0].prefix = block.prefix.clone();
+        }
+        let end = start + blocks.len() - 1;
+        let caret = Caret(end, blocks.last().unwrap().text.chars().count());
+        self.doc
+            .change(start..start + usize::from(replace), blocks, self.caret);
+        while !self.visible_blocks().contains(&end) && !self.zoom.is_empty() {
+            self.zoom_out();
+        }
+        self.jump = Some(start);
+        self.modified(caret);
+    }
+
     pub fn insert_image(
         &mut self,
         ctx: &Context,
@@ -206,7 +343,9 @@ impl Editor {
         let markdown = vault::store_image(root, note, stem, ext, &bytes)?;
         let mut block = Block::parse(&markdown);
         let i = range.start;
-        if !range.is_empty() {
+        if range.is_empty() {
+            block.prefix = self.child_indent();
+        } else {
             block.prefix = self.doc.blocks[i].indent().to_owned();
         }
         self.images
@@ -236,6 +375,7 @@ impl Editor {
             let q = query.to_lowercase();
             let items = TYPES
                 .iter()
+                .chain([&("AI Generate…", "ai", "spark")])
                 .filter(|(label, _, _)| label.to_lowercase().contains(&q))
                 .map(|(label, prefix, icon)| {
                     (label.to_string(), prefix.to_string(), icon.to_string())
@@ -307,13 +447,13 @@ impl Editor {
                         if self.choice == j {
                             ui.painter().rect_filled(r, 5., ACTIVE);
                         }
-                        if symbol == "image" {
+                        if matches!(symbol.as_str(), "image" | "spark" | "table") {
                             icon(
                                 ui.painter(),
                                 r.left_center() + vec2(19., 0.),
                                 18.,
                                 MINT,
-                                "image",
+                                symbol,
                             );
                         } else if start == 0 {
                             ui.painter().text(
@@ -349,7 +489,17 @@ impl Editor {
         if accept {
             let value = &items[self.choice].1;
             if start == 0 {
-                self.convert(i, value, true)
+                if value == "ai" {
+                    let mut block = self.doc.blocks[i].clone();
+                    block.text.clear();
+                    self.doc.change(i..i + 1, vec![block], self.caret);
+                    self.changed = true;
+                    self.caret = Caret(i, 0);
+                    self.dismissed = true;
+                    self.action = Some(Action::Generate(i));
+                } else {
+                    self.convert(i, value, true)
+                }
             } else {
                 let mut b = self.doc.blocks[i].clone();
                 let mut end = byte(&b.text, self.caret.1);
@@ -368,12 +518,17 @@ impl Editor {
     fn keyboard(&mut self, ui: &Ui, i: usize, sel: Range<usize>, galley: &Galley) -> bool {
         let b = &self.doc.blocks[i];
         let len = b.text.chars().count();
-        let n = self.doc.blocks.len();
+        let range = self.visible_blocks();
+        let n = range.end;
+        let root = self.zoom.last() == Some(&i);
         let pos = sel.start;
         let row = galley.layout_from_cursor(CCursor::new(pos)).row;
         let up = key(ui, Modifiers::COMMAND | Modifiers::SHIFT, Key::ArrowUp);
         let down = key(ui, Modifiers::COMMAND | Modifiers::SHIFT, Key::ArrowDown);
         if up || down {
+            if root || (up && self.zoom.last() == Some(&i.saturating_sub(1))) {
+                return false;
+            }
             let to = if up {
                 i.saturating_sub(1)
             } else {
@@ -382,11 +537,9 @@ impl Editor {
             self.doc.move_to(i, to);
             self.modified(Caret(to, pos));
         } else if b.kind() == Kind::Code && key(ui, Modifiers::COMMAND, Key::Enter) {
-            self.doc
-                .change(i + 1..i + 1, vec![Block::default()], self.caret);
-            self.modified(Caret(i + 1, 0));
+            self.insert_blank(i + 1);
         } else if b.kind() != Kind::Code && key(ui, Modifiers::NONE, Key::Enter) {
-            let cursor = self.doc.split(i, sel);
+            let cursor = self.doc.split(i, sel, root.then(|| self.child_indent()));
             self.modified(cursor);
         } else if sel.is_empty() && pos == 0 && key(ui, Modifiers::NONE, Key::Backspace) {
             if !b.prefix.is_empty() {
@@ -394,9 +547,11 @@ impl Editor {
                 b.prefix.clear();
                 self.doc.change(i..i + 1, vec![b], self.caret);
                 self.modified(Caret(i, 0));
-            } else if i > 0 {
+            } else if i > range.start {
                 let cursor = self.doc.merge(i);
                 self.modified(cursor);
+            } else {
+                return false;
             }
         } else if sel.is_empty() && pos == len && i + 1 < n && key(ui, Modifiers::NONE, Key::Delete)
         {
@@ -413,7 +568,7 @@ impl Editor {
             self.doc.change(i..i + 1, vec![b], self.caret);
             self.modified(Caret(i, pos));
         } else if sel.is_empty()
-            && i > 0
+            && i > range.start
             && ((row == 0 && key(ui, Modifiers::NONE, Key::ArrowUp))
                 || (pos == 0 && key(ui, Modifiers::NONE, Key::ArrowLeft)))
         {
@@ -443,6 +598,52 @@ impl Editor {
         true
     }
 
+    fn stage_input(&mut self, ctx: &Context) {
+        // TextEdit and block commands must see batched keystrokes in order.
+        ctx.input_mut(|input| {
+            if !self.pending.is_empty() {
+                self.pending.append(&mut input.events);
+                std::mem::swap(&mut self.pending, &mut input.events);
+            }
+            let mut text = false;
+            let mut command = false;
+            for (j, event) in input.events.iter().enumerate() {
+                match event {
+                    Event::Text(_) | Event::Paste(_) | Event::Cut => {
+                        if !command {
+                            text = true;
+                            continue;
+                        }
+                    }
+                    Event::Key {
+                        pressed: true,
+                        key:
+                            Key::Enter
+                            | Key::Tab
+                            | Key::Backspace
+                            | Key::Delete
+                            | Key::ArrowUp
+                            | Key::ArrowDown
+                            | Key::ArrowLeft
+                            | Key::ArrowRight,
+                        ..
+                    } => {
+                        if !text && !command {
+                            command = true;
+                            continue;
+                        }
+                    }
+                    _ => continue,
+                }
+                self.pending = input.events.split_off(j);
+                break;
+            }
+        });
+        if !self.pending.is_empty() {
+            ctx.request_repaint();
+        }
+    }
+
     fn edit(&mut self, ui: &mut Ui, i: usize, idx: &Index, focused: bool) {
         let id = ui.make_persistent_id(("input", self.serial, i));
         let ctx = ui.ctx().clone();
@@ -451,7 +652,7 @@ impl Editor {
         }
         let mut b = self.doc.blocks[i].clone();
         let kind = b.kind();
-        let (f, _, height) = typography(kind);
+        let (f, _, height) = typography(self.display_kind(i));
         let style = TextFormat {
             font_id: f.clone(),
             color: TEXT,
@@ -472,48 +673,16 @@ impl Editor {
         let w = ui.available_width();
         let mut done = false;
         if ctx.memory(|m| m.has_focus(id)) {
-            // TextEdit and block commands must see batched keystrokes in order.
-            ui.input_mut(|input| {
-                if !self.pending.is_empty() {
-                    self.pending.append(&mut input.events);
-                    std::mem::swap(&mut self.pending, &mut input.events);
-                }
-                let mut text = false;
-                let mut command = false;
-                for (j, event) in input.events.iter().enumerate() {
-                    match event {
-                        Event::Text(_) | Event::Paste(_) | Event::Cut => {
-                            if !command {
-                                text = true;
-                                continue;
-                            }
-                        }
-                        Event::Key {
-                            pressed: true,
-                            key:
-                                Key::Enter
-                                | Key::Tab
-                                | Key::Backspace
-                                | Key::Delete
-                                | Key::ArrowUp
-                                | Key::ArrowDown
-                                | Key::ArrowLeft
-                                | Key::ArrowRight,
-                            ..
-                        } => {
-                            if !text && !command {
-                                command = true;
-                                continue;
-                            }
-                        }
-                        _ => continue,
-                    }
-                    self.pending = input.events.split_off(j);
-                    break;
-                }
-            });
-            if !self.pending.is_empty() {
-                ctx.request_repaint();
+            self.stage_input(&ctx);
+            if kind == Kind::Text
+                && b.text.is_empty()
+                && let Some(data) = grid::take_paste(ui, false)
+            {
+                let table = Block::from_table(b.prefix, Table::from_tsv(&data));
+                self.doc.change(i..i + 1, vec![table], self.caret);
+                self.modified(Caret(i, 0));
+                ctx.request_discard("Paste table");
+                return;
             }
             let g = layouter(ui, &b.text, w);
             let anchor = ui.cursor().min
@@ -556,7 +725,13 @@ impl Editor {
             self.dismissed = false;
             if kind != Kind::Code && b.text.contains('\n') {
                 let mut pieces = parse(&b.text.replace("\r\n", "\n"));
-                pieces[0].prefix.insert_str(0, &b.prefix);
+                let first = &mut pieces[0];
+                if let Some(table) = &first.table {
+                    first.prefix.insert_str(0, b.indent());
+                    first.text = table.markdown(&first.prefix);
+                } else {
+                    first.prefix.insert_str(0, &b.prefix);
+                }
                 let end = pieces.last().unwrap().text.chars().count();
                 let len = pieces.len();
                 self.doc.change(i..i + 1, pieces, Caret(i, sel.start));
@@ -622,7 +797,7 @@ impl Editor {
             }
             return None;
         }
-        let mut inline = Inline::layout(kind, b.label(), ui.available_width());
+        let mut inline = Inline::layout(self.display_kind(i), b.label(), ui.available_width());
         let galley = ui.fonts_mut(|f| f.layout_job(std::mem::take(&mut inline.job)));
         let r = slot(
             ui,
@@ -665,29 +840,18 @@ impl Editor {
     fn handle(&mut self, ui: &mut Ui, i: usize, r: Rect, link_name: &str) {
         let over = ui.rect_contains_pointer(r.expand2(vec2(0., 2.)));
         let mid = pos2(r.left() + 29., r.top() + 13.);
-        let plus = Rect::from_center_size(mid - vec2(19., 0.), vec2(18., 23.));
         let grip = Rect::from_center_size(mid, vec2(19., 25.));
         let res = ui
             .interact(grip, ui.id().with(("handle", i)), Sense::click_and_drag())
             .on_hover_cursor(CursorIcon::Grab);
-        let add = click(ui, plus, "Insert block below");
         let open = Popup::is_id_open(ui.ctx(), Popup::default_response_id(&res));
         if over || open || self.dragging == Some(i) || self.active == Some(i) {
             if res.hovered() {
                 ui.painter().rect_filled(grip, 4., HOVER);
             }
-            if add.hovered() {
-                ui.painter().rect_filled(plus, 4., HOVER);
-            }
             icon(ui.painter(), mid, 18., MUTED, "handle");
-            icon(ui.painter(), plus.center(), 15., MUTED, "plus");
         }
-        if add.clicked() {
-            self.doc
-                .change(i + 1..i + 1, vec![Block::default()], self.caret);
-            self.modified(Caret(i + 1, 0));
-        }
-        if res.drag_started() {
+        if res.drag_started() && self.zoom.last() != Some(&i) {
             self.dragging = Some(i);
         }
         Popup::from_toggle_button_response(&res)
@@ -695,21 +859,52 @@ impl Editor {
             .width(202.)
             .show(|ui| {
                 ui.set_width(192.);
-                for &(label, marker, symbol) in TYPES {
-                    let image = symbol == "image";
-                    let label = if image && self.doc.blocks[i].kind() == Kind::Image {
-                        "Replace image…"
+                let root = self.zoom.last() == Some(&i);
+                let (label, shortcut) = if root {
+                    ("Zoom out", "⌥ ⌘ ←")
+                } else {
+                    ("Zoom in", "⌥ ⌘ →")
+                };
+                if row(ui, "expand", label, shortcut, false).clicked() {
+                    if root {
+                        self.zoom_out();
                     } else {
-                        label
-                    };
-                    if row(ui, if image { "image" } else { "" }, label, "", false).clicked() {
-                        self.convert(i, marker, false);
+                        self.zoom_in(i);
+                    }
+                    ui.ctx().request_discard("Outline zoom");
+                    return;
+                }
+                rule(ui, 8.);
+                if row(ui, "spark", "AI Generate…", "/ai", false).clicked() {
+                    self.action = Some(Action::Generate(i));
+                }
+                if let Some(table) = &self.doc.blocks[i].table {
+                    if row(ui, "copy", "Copy table", "", false)
+                        .on_hover_text("Copy cells for a spreadsheet")
+                        .clicked()
+                    {
+                        ui.ctx().copy_text(table.tsv());
+                    }
+                } else {
+                    for &(label, marker, symbol) in TYPES {
+                        let image = symbol == "image";
+                        let label = if image && self.doc.blocks[i].kind() == Kind::Image {
+                            "Replace image…"
+                        } else {
+                            label
+                        };
+                        if row(ui, symbol, label, "", false).clicked() {
+                            self.convert(i, marker, false);
+                        }
                     }
                 }
                 rule(ui, 8.);
                 let b = &self.doc.blocks[i];
                 if !b.text.is_empty()
-                    && !matches!(b.kind(), Kind::Image | Kind::Code | Kind::Divider)
+                    && !matches!(
+                        b.kind(),
+                        Kind::Image | Kind::Code | Kind::Divider | Kind::Table
+                    )
                     && row(ui, "link", "Copy block link", "", false).clicked()
                 {
                     let id = self.doc.reference_block(i);
@@ -723,6 +918,9 @@ impl Editor {
                     self.modified(Caret(i + 1, 0));
                 }
                 if row(ui, "trash", "Delete block", "", false).clicked() {
+                    if root {
+                        self.zoom_out();
+                    }
                     let v = if self.doc.blocks.len() == 1 {
                         vec![Block::default()]
                     } else {
@@ -756,9 +954,26 @@ impl Editor {
             self.heights.clear();
             self.width = width;
         }
-        let scroll = ScrollArea::vertical()
+        let target = self.jump.or(self.focus.map(|p| p.0)).or(self.active);
+        while let Some(&i) = self.zoom.last() {
+            if i < self.doc.blocks.len() && target.is_none_or(|t| self.doc.subtree(i).contains(&t))
+            {
+                break;
+            }
+            self.zoom.pop();
+            self.heights.clear();
+        }
+        let range = self.visible_blocks();
+        let base = self
+            .zoom
+            .last()
+            .map_or(0, |&i| self.doc.blocks[i].indent().len());
+        let mut scroll = ScrollArea::vertical()
             .id_salt(("editor", path, self.source.is_some()))
             .auto_shrink([false, false]);
+        if std::mem::take(&mut self.reset_scroll) {
+            scroll = scroll.vertical_scroll_offset(0.);
+        }
         scroll.show(ui, |ui| {
             ui.set_width(width);
             let x = ui.min_rect().left() + pad;
@@ -787,6 +1002,46 @@ impl Editor {
                 });
                 return;
             }
+            if !self.zoom.is_empty() {
+                let rect = make(ui, 0.);
+                ui.scope_builder(UiBuilder::new().max_rect(rect), |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .link(vault::title(path))
+                            .on_hover_text("Show full note")
+                            .clicked()
+                        {
+                            self.set_depth(0);
+                        }
+                        for depth in 1..self.zoom.len() {
+                            let b = &self.doc.blocks[self.zoom[depth - 1]];
+                            let label = b.label().lines().next().unwrap_or("").trim();
+                            let short = if label.chars().count() > 32 {
+                                format!("{}…", label.chars().take(31).collect::<String>())
+                            } else {
+                                label.to_owned()
+                            };
+                            ui.label("›");
+                            if ui
+                                .link(if label.is_empty() { "Untitled" } else { &short })
+                                .clicked()
+                            {
+                                self.set_depth(depth);
+                                break;
+                            }
+                        }
+                        ui.label("›");
+                        if ui.small_button("Zoom out").on_hover_text("⌥ ⌘ ←").clicked() {
+                            self.zoom_out();
+                        }
+                    });
+                });
+                if self.reset_scroll {
+                    ui.ctx().request_discard("Outline navigation");
+                    return;
+                }
+                ui.add_space(12.);
+            }
             let cover = self.doc.blocks[0].kind() == Kind::Image;
             let n = self.doc.blocks.len();
             self.heights.resize(n, 33.);
@@ -800,8 +1055,8 @@ impl Editor {
                 self.active = Some(i);
             }
             let jump = self.jump.take();
-            for i in 0..=n {
-                if i == usize::from(cover) {
+            for i in range.start..=range.end {
+                if self.zoom.is_empty() && i == usize::from(cover) {
                     if cover {
                         ui.add_space(14.);
                     }
@@ -813,7 +1068,7 @@ impl Editor {
                         self.action = Some(Action::Rename);
                     }
                 }
-                if i == n {
+                if i == range.end {
                     break;
                 }
                 let top = ui.cursor().min.y;
@@ -825,7 +1080,8 @@ impl Editor {
                 }
                 let b = &self.doc.blocks[i];
                 let kind = b.kind();
-                let indent = (b.indent().len() as f32 * 11.).min(body_width * 0.42);
+                let indent =
+                    (b.indent().len().saturating_sub(base) as f32 * 11.).min(body_width * 0.42);
                 let inset = match kind {
                     Kind::Bullet | Kind::Task(_) => 27.,
                     Kind::Number => 32.,
@@ -836,7 +1092,7 @@ impl Editor {
                 if matches!(kind, Kind::Heading(_)) {
                     ui.add_space(14.)
                 }
-                if kind == Kind::Code || kind == Kind::Quote {
+                if matches!(kind, Kind::Code | Kind::Quote | Kind::Table) {
                     ui.add_space(9.)
                 }
                 let rect = make(ui, indent + inset);
@@ -877,6 +1133,10 @@ impl Editor {
                     .scope_builder(
                         UiBuilder::new().id_salt(("block", i)).max_rect(rect),
                         |ui| {
+                            if kind == Kind::Table {
+                                self.grid(ui, i, editing && focus.is_some());
+                                return;
+                            }
                             if kind == Kind::Image {
                                 self.image_block(ui, i, root, path);
                                 if !editing {
@@ -896,6 +1156,38 @@ impl Editor {
                     pos2(x - 43., rect.top()),
                     pos2(x + body_width, response.rect.bottom()),
                 );
+                if self.doc.blocks.len() == n
+                    && kind == Kind::Text
+                    && self.doc.blocks[i].text.is_empty()
+                    && rect.width() > 385.
+                    && (editing || ui.rect_contains_pointer(r))
+                {
+                    let button =
+                        Rect::from_min_size(rect.right_top() - vec2(76., 0.), vec2(76., 26.));
+                    let add =
+                        click(ui, button, "Insert table").on_hover_text("Insert table  /table");
+                    let color = if add.hovered() { MINT } else { MUTED };
+                    if add.hovered() {
+                        ui.painter().rect_filled(button, 5., ACTIVE);
+                    }
+                    icon(
+                        ui.painter(),
+                        button.left_center() + vec2(15., 0.),
+                        16.,
+                        color,
+                        "table",
+                    );
+                    text(
+                        ui.painter(),
+                        button.left_center() + vec2(29., 0.),
+                        "Table",
+                        font(14.),
+                        color,
+                    );
+                    if add.clicked() {
+                        self.convert(i, "table", false);
+                    }
+                }
                 if kind == Kind::Code || kind == Kind::Quote {
                     let panel = r.with_min_x(x + indent).expand2(vec2(0., 8.));
                     ui.painter().set(
@@ -928,16 +1220,16 @@ impl Editor {
                 if self.doc.blocks.len() == n {
                     self.handle(ui, i, r, idx.link_name(path));
                 }
-                if self.doc.blocks.len() != n {
+                if self.doc.blocks.len() != n || self.reset_scroll {
                     ui.ctx().request_discard("Block count changed");
-                    break;
+                    return;
                 }
                 if let Some(from) = self.dragging
                     && let Some(pos) = ui.input(|s| s.pointer.interact_pos())
                 {
                     ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
                     if r.expand2(vec2(0., 9.)).contains(pos) && from != i {
-                        let after = pos.y > r.center().y;
+                        let after = self.zoom.last() == Some(&i) || pos.y > r.center().y;
                         let y = if after { r.bottom() + 3. } else { r.top() - 3. };
                         ui.painter()
                             .line_segment([pos2(x, y), pos2(r.right(), y)], (2., MINT));
@@ -965,13 +1257,11 @@ impl Editor {
                 .on_hover_cursor(CursorIcon::Text)
                 .clicked()
             {
-                let last = self.doc.blocks.len() - 1;
-                if self.doc.blocks[last].text.is_empty() {
+                let last = range.end - 1;
+                if self.zoom.last() != Some(&last) && self.doc.blocks[last].text.is_empty() {
                     self.focus(Caret(last, 0));
                 } else {
-                    self.doc
-                        .change(last + 1..last + 1, vec![Block::default()], self.caret);
-                    self.modified(Caret(last + 1, 0));
+                    self.insert_blank(last + 1);
                 }
             }
         });

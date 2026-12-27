@@ -70,6 +70,25 @@ impl Inline {
             out.append(code.strip_suffix("\n```").unwrap_or(code), &base);
             return out;
         }
+        out.parse(raw, base);
+        out
+    }
+    pub fn cell(raw: &str, width: f32, header: bool) -> Self {
+        let mut out = Self::default();
+        out.job.wrap.max_width = width;
+        out.parse(
+            raw,
+            TextFormat {
+                font_id: if header { bold(16.) } else { font(16.) },
+                color: if header { TEXT } else { BODY },
+                line_height: Some(22.),
+                ..Default::default()
+            },
+        );
+        out
+    }
+    fn parse(&mut self, raw: &str, base: TextFormat) {
+        let out = self;
         let mut start = 0;
         let mut skip = 0;
         for (i, c) in raw.char_indices() {
@@ -153,7 +172,6 @@ impl Inline {
             start = skip;
         }
         out.append(&raw[start..], &base);
-        out
     }
 }
 

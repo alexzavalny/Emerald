@@ -1,5 +1,7 @@
+use crate::table::Table;
 use std::{
     ops::Range,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -14,6 +16,7 @@ pub enum Kind {
     Code,
     Divider,
     Image,
+    Table,
 }
 
 pub const TYPES: &[(&str, &str, &str)] = &[
@@ -22,6 +25,7 @@ pub const TYPES: &[(&str, &str, &str)] = &[
     ("Heading 2", "## ", "H2"),
     ("Heading 3", "### ", "H3"),
     ("To-do list", "- [ ] ", "☑"),
+    ("Table", "table", "table"),
     ("Image", "![", "image"),
     ("Bulleted list", "- ", "•"),
     ("Numbered list", "1. ", "1."),
@@ -34,6 +38,8 @@ pub const TYPES: &[(&str, &str, &str)] = &[
 pub struct Block {
     pub prefix: String,
     pub text: String,
+    // Preserve the original spelling of imported tables until the first edit.
+    pub table: Option<Arc<Table>>,
 }
 
 impl Block {
@@ -62,12 +68,23 @@ impl Block {
         Self {
             prefix: prefix.into(),
             text: text.into(),
+            table: None,
+        }
+    }
+    pub fn from_table(prefix: String, table: Table) -> Self {
+        Self {
+            text: table.markdown(&prefix),
+            prefix,
+            table: Some(Arc::new(table)),
         }
     }
     pub fn indent(&self) -> &str {
         &self.prefix[..self.prefix.len() - self.prefix.trim_start().len()]
     }
     pub fn kind(&self) -> Kind {
+        if self.table.is_some() {
+            return Kind::Table;
+        }
         let p = self.prefix.trim_start();
         if p.starts_with('#') {
             Kind::Heading(p.len() - 1)
@@ -97,6 +114,9 @@ impl Block {
             .map(|p| p.1)
     }
     pub fn reference(&self) -> Option<(&str, &str)> {
+        if self.table.is_some() {
+            return None;
+        }
         let (body, id) = self.text.rsplit_once(" ^")?;
         (!id.is_empty() && id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-'))
             .then_some((body, id))
@@ -174,7 +194,7 @@ impl Block {
 
 pub fn parse(input: &str) -> Vec<Block> {
     let mut blocks = Vec::new();
-    let mut lines = input.split('\n');
+    let mut lines = input.split('\n').peekable();
     while let Some(line) = lines.next() {
         let mut b = Block::parse(line);
         if b.kind() == Kind::Code {
@@ -185,6 +205,11 @@ pub fn parse(input: &str) -> Vec<Block> {
                     break;
                 }
             }
+        } else if b.kind() == Kind::Text
+            && let Some((table, source)) = Table::parse(&b.text, &mut lines)
+        {
+            b.text = source;
+            b.table = Some(Arc::new(table));
         }
         blocks.push(b);
     }
@@ -195,6 +220,7 @@ pub fn byte(s: &str, char_pos: usize) -> usize {
     s.char_indices().nth(char_pos).map_or(s.len(), |(n, _)| n)
 }
 
+/// Block index and character offset, or the row-major cell index in a table.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Caret(pub usize, pub usize);
 
@@ -213,6 +239,32 @@ pub struct Document {
 }
 
 impl Document {
+    // Keep absolute indices so scoped edits use the same history and Markdown.
+    pub fn subtree(&self, root: usize) -> Range<usize> {
+        let block = &self.blocks[root];
+        let mut end = root + 1;
+        match block.kind() {
+            Kind::Heading(level) => {
+                while end < self.blocks.len()
+                    && !matches!(self.blocks[end].kind(), Kind::Heading(n) if n <= level)
+                {
+                    end += 1;
+                }
+            }
+            _ => {
+                let depth = block.indent().len();
+                for (i, b) in self.blocks.iter().enumerate().skip(end) {
+                    if b.indent().len() > depth {
+                        end = i + 1;
+                    } else if !b.text.is_empty() || !b.prefix.trim().is_empty() {
+                        break;
+                    }
+                }
+            }
+        }
+        root..end
+    }
+
     pub fn anchor(&self, fragment: &str) -> Option<usize> {
         if let Some(id) = fragment.strip_prefix('^') {
             self.blocks
@@ -254,6 +306,23 @@ impl Document {
             redo: vec![],
             typing: None,
         }
+    }
+    pub fn word_count(&self) -> usize {
+        self.blocks
+            .iter()
+            .map(|b| {
+                if let Some(table) = &b.table {
+                    table
+                        .rows
+                        .iter()
+                        .flatten()
+                        .map(|v| v.split_whitespace().count())
+                        .sum()
+                } else {
+                    b.prefix.split_whitespace().count() + b.text.split_whitespace().count()
+                }
+            })
+            .sum()
     }
     pub fn markdown(&self) -> String {
         let mut s = String::new();
@@ -304,6 +373,9 @@ impl Document {
         }
         self.undo.push(prev);
     }
+    pub fn end_typing(&mut self) {
+        self.typing = None;
+    }
     pub fn edit(&mut self, i: usize, block: Block, pos: usize) {
         if self
             .typing
@@ -315,24 +387,40 @@ impl Document {
         }
         self.typing = Some((i, Instant::now()));
     }
-    pub fn split(&mut self, i: usize, selected: Range<usize>) -> Caret {
+    pub fn split(
+        &mut self,
+        i: usize,
+        selected: Range<usize>,
+        child_indent: Option<String>,
+    ) -> Caret {
         let mut b = self.blocks[i].clone();
         let cursor = Caret(i, selected.start);
         let right = b.text.split_off(byte(&b.text, selected.end));
         b.text.truncate(byte(&b.text, selected.start));
-        if b.text.is_empty() && right.is_empty() && !b.prefix.is_empty() {
+        if child_indent.is_none() && b.text.is_empty() && right.is_empty() && !b.prefix.is_empty() {
             self.change(i..i + 1, vec![Block::default()], cursor);
             return Caret(i, 0);
         }
         let next = Block {
-            prefix: b.next_prefix(),
+            prefix: child_indent.unwrap_or_else(|| b.next_prefix()),
             text: right,
+            table: None,
         };
         self.change(i..i + 1, vec![b, next], cursor);
         Caret(i + 1, 0)
     }
     pub fn merge(&mut self, i: usize) -> Caret {
         let mut b = self.blocks[i - 1].clone();
+        // A paragraph at the edge of a grid must never become part of its last cell.
+        if b.kind() == Kind::Table {
+            if self.blocks[i] == Block::default() {
+                self.change(i..i + 1, vec![], Caret(i, 0));
+            }
+            return Caret(i - 1, b.text.chars().count());
+        }
+        if self.blocks[i].kind() == Kind::Table && b != Block::default() {
+            return Caret(i, 0);
+        }
         let pos = b.text.chars().count();
         if b.text.is_empty() && b.prefix.is_empty() {
             b = self.blocks[i].clone();
@@ -376,7 +464,7 @@ mod tests {
     #[test]
     fn unicode_history() {
         let mut d = Document::new("- [x] Зима☃️\n- last");
-        d.split(0, 4..4);
+        d.split(0, 4..4, None);
         assert_eq!(d.markdown(), "- [x] Зима\n- [ ] ☃️\n- last");
         d.move_to(1, 2);
         assert_eq!(d.markdown(), "- [x] Зима\n- last\n- [ ] ☃️");

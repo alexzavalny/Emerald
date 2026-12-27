@@ -207,6 +207,7 @@ pub struct Entry {
 }
 
 pub fn wiki_target(link: &str) -> &str {
+    let link = link.split_once("\\|").map_or(link, |(target, _)| target);
     link.split(['|', '#']).next().unwrap_or("").trim()
 }
 

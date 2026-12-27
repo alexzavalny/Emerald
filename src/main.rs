@@ -1,9 +1,11 @@
+mod ai;
 mod document;
 mod editor;
 mod graph;
 mod inline;
 mod shell;
 mod style;
+mod table;
 mod vault;
 
 use editor::{Action, Editor};
@@ -82,7 +84,6 @@ enum Dialog {
 }
 
 struct App {
-    logo: TextureHandle,
     prefs: Prefs,
     persist: bool,
     idx: Index,
@@ -98,6 +99,7 @@ struct App {
     forward: Vec<String>,
     graph: bool,
     graph_view: graph::Graph,
+    ai: Option<ai::Panel>,
     dialog: Option<Dialog>,
     query: String,
     results: Vec<String>,
@@ -142,18 +144,7 @@ impl App {
                 prefs.collapsed.insert("Projects".into());
             }
         }
-        let crystal = image::load_from_memory(include_bytes!("../assets/crystal.png"))
-            .unwrap()
-            .into_rgba8();
         let mut app = Self {
-            logo: ctx.load_texture(
-                "Emerald",
-                ColorImage::from_rgba_unmultiplied(
-                    [crystal.width() as usize, crystal.height() as usize],
-                    &crystal,
-                ),
-                TextureOptions::LINEAR,
-            ),
             prefs,
             persist,
             idx: Index::default(),
@@ -169,6 +160,7 @@ impl App {
             forward: vec![],
             graph: false,
             graph_view: graph::Graph::default(),
+            ai: None,
             dialog: None,
             query: String::new(),
             results: vec![],
@@ -275,7 +267,7 @@ impl App {
     fn load(&mut self, path: String, body: String) {
         self.prefs.current = path;
         self.editor = Editor::new(&body);
-        self.words = body.split_whitespace().count();
+        self.words = self.editor.doc.word_count();
         self.original = body;
         self.graph = false;
         self.failed = false;
@@ -303,7 +295,11 @@ impl App {
                 self.scan = None;
             }
             self.idx.insert(path, content.clone());
-            self.words = content.split_whitespace().count();
+            self.words = if self.editor.source.is_some() {
+                document::Document::new(&content).word_count()
+            } else {
+                self.editor.doc.word_count()
+            };
             self.original = content;
             self.connections();
         }
@@ -587,11 +583,13 @@ impl App {
     }
 
     fn shortcuts(&mut self, ctx: &Context) {
-        if self.dialog.is_some() {
+        if self.dialog.is_some() || self.ai.is_some() {
             return;
         }
         let cmd = |k| ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, k));
-        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::N)) {
+        if cmd(Key::Comma) {
+            self.ai = Some(ai::Panel::settings());
+        } else if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::N)) {
             self.prompt(Dialog::Folder, "");
         } else if cmd(Key::N) {
             self.prompt(Dialog::New, "")
@@ -619,7 +617,16 @@ impl App {
             if cmd(Key::Slash) {
                 self.editor.toggle_source();
             } else if self.editor.source.is_none() {
-                if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z)) {
+                let zoom =
+                    |k| ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::ALT, k));
+                if zoom(Key::ArrowRight) {
+                    ctx.memory_mut(|m| m.move_focus(FocusDirection::None));
+                    self.editor.zoom_at_caret();
+                } else if zoom(Key::ArrowLeft) {
+                    self.editor.zoom_out();
+                } else if ctx
+                    .input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z))
+                {
                     self.editor.undo(true)
                 } else if cmd(Key::Z) {
                     self.editor.undo(false)

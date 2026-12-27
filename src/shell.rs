@@ -107,10 +107,6 @@ impl App {
                 }
                 if self.prefs.current.is_empty() || self.idx.notes.is_empty() {
                     let center = r.center();
-                    Image::new(&self.logo).paint_at(
-                        ui,
-                        Rect::from_center_size(center - vec2(0., 74.), Vec2::splat(76.)),
-                    );
                     ui.painter().text(
                         center - vec2(0., 16.),
                         Align2::CENTER_CENTER,
@@ -161,6 +157,13 @@ impl App {
                         .show(&mut edit, &self.prefs.root, &self.prefs.current, &self.idx)
                 {
                     match a {
+                        Action::Generate(i) => {
+                            self.ai = Some(ai::Panel::generate(
+                                &self.prefs.current,
+                                i,
+                                &self.editor.doc.blocks[i],
+                            ))
+                        }
                         Action::Link(s) => self.follow(ctx, s),
                         Action::Rename => self.prompt(Dialog::Rename, ""),
                         Action::PickImage(range) => {
@@ -182,7 +185,11 @@ impl App {
                     }
                 }
             });
-        if let Some(d) = self.dialog {
+        if let Some(panel) = &mut self.ai {
+            if panel.show(ctx, &self.prefs.current, &mut self.editor) {
+                self.ai = None;
+            }
+        } else if let Some(d) = self.dialog {
             self.modal(ctx, d);
         }
     }
@@ -202,20 +209,8 @@ impl App {
         {
             self.prefs.hide_left = true;
         }
-        let brand = slot(ui, 49.);
-        Image::new(&self.logo).paint_at(
-            ui,
-            Rect::from_center_size(brand.left_center() + vec2(32., -2.), Vec2::splat(44.)),
-        );
-        text(
-            ui.painter(),
-            brand.left_center() + vec2(55., -2.),
-            "Emerald",
-            bold(24.),
-            TEXT,
-        );
         let mut content = r.shrink2(vec2(12., 0.));
-        content.min.y = brand.bottom() + 10.;
+        content.min.y = top.bottom() + 10.;
         content.max.y -= 55.;
         let mut body = child(ui, "list", content);
         let new = slot(&mut body, 38.);
@@ -447,6 +442,9 @@ impl App {
             .frame(popup())
             .show(|ui| {
                 ui.set_width(222.);
+                if row(ui, "settings", "Settings…", "⌘ ,", false).clicked() {
+                    self.ai = Some(ai::Panel::settings());
+                }
                 if row(ui, "folder", "Open folder…", "⌘ O", false).clicked() {
                     self.pick(ui.ctx());
                 }
@@ -598,6 +596,9 @@ impl App {
                     self.reveal(true);
                 }
                 rule(ui, 6.);
+                if row(ui, "settings", "Settings…", "⌘ ,", false).clicked() {
+                    self.ai = Some(ai::Panel::settings());
+                }
                 if row(ui, "trash", "Move to trash", "", false).clicked() {
                     self.prompt(Dialog::Delete, "");
                 }
@@ -641,19 +642,22 @@ impl App {
             },
         );
         text(ui.painter(), l + vec2(20., 0.), state, font(13.5), MUTED);
+        let words = if self.words == 1 {
+            "1 word".to_owned()
+        } else {
+            format!("{} words", self.words)
+        };
         let info = if self.graph {
             format!(
                 "{} notes     •     Scroll to zoom, drag to pan",
                 self.idx.notes.len()
             )
         } else if self.editor.source.is_some() {
-            format!("{} words      ·      Markdown source", self.words)
+            format!("{words}      ·      Markdown source")
         } else {
-            format!(
-                "{} blocks      ·      {} words      ·      Markdown",
-                self.editor.doc.blocks.len(),
-                self.words
-            )
+            let count = self.editor.doc.blocks.len();
+            let unit = if count == 1 { "block" } else { "blocks" };
+            format!("{count} {unit}      ·      {words}      ·      Markdown")
         };
         ui.painter().text(
             r.right_center() - vec2(20., 0.),
@@ -888,8 +892,13 @@ impl App {
                         ("Open a folder", "⌘ O"),
                         ("Markdown source", "⌘ /"),
                         ("Undo / redo", "⌘ Z  /  ⇧ ⌘ Z"),
+                        ("Zoom in / out", "⌥ ⌘ →  /  ←"),
                         ("Move a block", "⇧ ⌘ ↑  /  ↓"),
+                        ("Settings", "⌘ ,"),
                         ("Block menu", "/"),
+                        ("Insert table", "/table"),
+                        ("Table · across / down", "Tab  /  Enter"),
+                        ("Exit table or code block", "⌘ Enter"),
                         ("Link a note", "[["),
                         ("Bold / italic", "⌘ B  /  ⌘ I"),
                     ] {
