@@ -32,7 +32,7 @@ Type `/image` and press **Enter** to choose a PNG, JPEG or WebP file. You can al
 
 Hover over the note title and click **+ Property**. Enter a name and optional value, then press **Enter** to add it or **Esc** to cancel. Edit values below the title. Simple YAML fields are stored in the note itself. Enter a number, `true`, `false`, a JSON array of strings or plain text. Use **⌘ /** for nested YAML and multiline values.
 
-Click **+** beside **Queries** in the sidebar to save a table of notes. Choose a folder including subfolders, filter by name or one property, and click a header to change the sort order. **Columns** shows existing properties and lets you add a new column. Click a value to edit it, then press **Enter** to save or **Escape** to cancel. Click a note name to open it. **+ New note** creates a Markdown file in the selected folder.
+Click **+** beside **Queries** in the sidebar to save a table of notes. Choose a folder including subfolders, filter by name, one property, or **Any property** (matches property names and values), and click a header to change the sort order. **+ Filter** adds another filter; notes must match all of them. **Columns** shows existing properties and lets you add a new column. Click a value to edit it, then press **Enter** to save or **Escape** to cancel. Click a note name to open it. **+ New note** creates a Markdown file in the selected folder.
 
 Each `.query` file contains JSON view settings. Right-click a query to rename it or move it to the trash. Removing a query leaves all its notes intact.
 

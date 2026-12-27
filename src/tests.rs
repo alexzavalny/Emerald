@@ -1180,6 +1180,54 @@ fn query_new_note_popup_takes_typing_immediately() {
 }
 
 #[test]
+fn add_and_remove_query_filters() {
+    let root = tempfile::tempdir().unwrap();
+    vault::create(root.path(), "A.md", b"---\nplace: Riga\n---\n").unwrap();
+    // Saved before queries could hold more than one filter.
+    let old = r#"{"columns":["place"],"folder":"","filter":"place","contains":"rig","sort":"","descending":false}"#;
+    vault::create(root.path(), "Trips.query", old.as_bytes()).unwrap();
+    let mut t = UiTest::open(root.path());
+    t.app.open_query("Trips.query");
+    assert!(t.app.active_query.is_some());
+    t.frame(vec![]);
+    let find = |t: &mut UiTest, label: &str| -> Vec<Pos2> {
+        let raw = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280., 820.))),
+            ..Default::default()
+        };
+        let out = t.ctx.run(raw, |ctx| {
+            t.app.update(ctx, &mut eframe::Frame::_new_kittest())
+        });
+        out.shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                Shape::Text(s) if s.galley.text() == label => {
+                    Some(s.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    let saved = || -> serde_json::Value {
+        serde_json::from_slice(&fs::read(root.path().join("Trips.query")).unwrap()).unwrap()
+    };
+    assert_eq!(find(&mut t, "1 note").len(), 1);
+    let add = find(&mut t, "+ Filter")[0];
+    t.click(add);
+    let hint = find(&mut t, "Contains…")[0];
+    t.click(hint);
+    t.type_text("oslo");
+    assert_eq!(saved()["more"], serde_json::json!([["*", "oslo"]]));
+    assert_eq!(find(&mut t, "0 notes").len(), 1);
+    // Removing the first filter keeps the second one.
+    let text = find(&mut t, "rig")[0];
+    t.click(text + vec2(165., 0.)); // Close button at the end of the first box
+    assert_eq!(saved()["filter"], "*");
+    assert_eq!(saved()["contains"], "oslo");
+    assert!(saved().get("more").is_none());
+}
+
+#[test]
 fn panels_slide_and_the_note_wraps_once() {
     let root = tempfile::tempdir().unwrap();
     vault::create(root.path(), "A.md", b"Sliding text").unwrap();

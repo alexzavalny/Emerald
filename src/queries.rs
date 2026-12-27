@@ -8,6 +8,9 @@ struct View {
     folder: String,
     filter: String,
     contains: String,
+    /// Further (key, text) filters. Absent from files that have a single filter.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    more: Vec<(String, String)>,
     sort: String,
     descending: bool,
 }
@@ -20,16 +23,42 @@ fn value<'a>(path: &'a str, e: &'a vault::Entry, key: &str) -> &'a str {
     }
 }
 
+/// Filter key for every property. `valid_key` rejects it, so no real property can collide.
+const ANY: &str = "*";
+
+fn keys(index: &Index) -> BTreeSet<String> {
+    index
+        .notes
+        .values()
+        .flat_map(|e| e.properties.fields.keys().cloned())
+        .collect()
+}
+
+fn matches(path: &str, e: &vault::Entry, key: &str, q: &str) -> bool {
+    let has = |s: &str| s.to_lowercase().contains(q);
+    if key == ANY {
+        e.properties.fields.iter().any(|(k, v)| has(k) || has(v))
+    } else {
+        has(value(path, e, key))
+    }
+}
+
 impl View {
+    fn filters(&self) -> impl Iterator<Item = (&str, &str)> {
+        std::iter::once((&self.filter, &self.contains))
+            .chain(self.more.iter().map(|(k, q)| (k, q)))
+            .map(|(k, q)| (k.as_str(), q.as_str()))
+            .filter(|(_, q)| !q.is_empty())
+    }
     fn rows<'a>(&self, index: &'a Index) -> Vec<&'a String> {
-        let q = self.contains.to_lowercase();
+        let filters: Vec<_> = self.filters().map(|(k, q)| (k, q.to_lowercase())).collect();
         let prefix = format!("{}/", self.folder);
         let mut rows: Vec<_> = index
             .notes
             .iter()
             .filter(|(p, e)| {
                 (self.folder.is_empty() || p.starts_with(&prefix))
-                    && (q.is_empty() || value(p, e, &self.filter).to_lowercase().contains(&q))
+                    && filters.iter().all(|(k, q)| matches(p, e, k, q))
             })
             .map(|(p, _)| p)
             .collect();
@@ -89,14 +118,8 @@ pub(super) fn query_path(name: &str) -> io::Result<String> {
 impl App {
     pub(super) fn create_query(&mut self) -> io::Result<()> {
         let path = query_path(&self.query)?;
-        let keys: BTreeSet<_> = self
-            .idx
-            .notes
-            .values()
-            .flat_map(|e| e.properties.fields.keys().cloned())
-            .collect();
         let view = View {
-            columns: keys.into_iter().take(5).collect(),
+            columns: keys(&self.idx).into_iter().take(5).collect(),
             ..Default::default()
         };
         let raw = serde_json::to_string_pretty(&view)?;
@@ -213,7 +236,7 @@ impl App {
                             match create() {
                                 Ok(path) => {
                                     b.new_name.clear();
-                                    if !b.view.contains.is_empty() {
+                                    if b.view.filters().next().is_some() {
                                         open = Some(path);
                                     }
                                     ui.close();
@@ -255,59 +278,87 @@ impl App {
                             ui.selectable_value(&mut v.folder, f.clone(), f);
                         }
                     });
-                // A fixed box keeps the field picker and its text together when the row wraps.
-                let (r, _) = ui.allocate_exact_size(vec2(320., 32.), Sense::hover());
-                ui.painter()
-                    .rect(r, 8, SIDE, (1., LINE), StrokeKind::Inside);
-                let mut group = ui.new_child(
-                    UiBuilder::new()
-                        .id_salt("filter")
-                        .max_rect(r)
-                        .layout(Layout::left_to_right(Align::Center)),
-                );
-                group.scope(|ui| {
-                    let w = &mut ui.visuals_mut().widgets;
-                    for w in [&mut w.inactive, &mut w.hovered, &mut w.active, &mut w.open] {
-                        w.weak_bg_fill = Color32::TRANSPARENT;
-                        w.bg_stroke = Stroke::NONE;
-                    }
-                    ComboBox::from_id_salt("filter")
-                        .width(110.)
-                        .truncate()
-                        .selected_text(if v.filter.is_empty() {
-                            "Name"
-                        } else {
-                            &v.filter
-                        })
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut v.filter, String::new(), "Name");
-                            for k in &v.columns {
-                                ui.selectable_value(&mut v.filter, k.clone(), k);
-                            }
-                        });
-                });
-                let x = r.left() + 118.;
-                line(ui.painter(), pos2(x, r.top()), pos2(x, r.bottom()), LINE);
-                group.place(
-                    Rect::from_min_max(pos2(x + 10., r.top()), r.right_bottom() - vec2(32., 0.)),
-                    TextEdit::singleline(&mut v.contains)
-                        .hint_text(RichText::new("Contains…").color(MUTED))
-                        .font(font(14.))
-                        .vertical_align(Align::Center)
-                        .frame(false)
-                        .margin(0),
-                );
-                if !v.contains.is_empty()
-                    && tool(
-                        &mut group,
-                        r.right_center() - vec2(17., 0.),
-                        "close",
-                        "Clear filter",
-                        MUTED,
-                    )
-                    .clicked()
+                let extra = !v.more.is_empty();
+                let mut remove = None;
+                for (i, (filter, contains)) in std::iter::once((&mut v.filter, &mut v.contains))
+                    .chain(v.more.iter_mut().map(|(k, q)| (k, q)))
+                    .enumerate()
                 {
-                    v.contains.clear()
+                    // A fixed box keeps the field picker and its text together when the row wraps.
+                    let (r, _) = ui.allocate_exact_size(vec2(320., 32.), Sense::hover());
+                    ui.painter()
+                        .rect(r, 8, SIDE, (1., LINE), StrokeKind::Inside);
+                    let mut group = ui.new_child(
+                        UiBuilder::new()
+                            .id_salt(("filter", i))
+                            .max_rect(r)
+                            .layout(Layout::left_to_right(Align::Center)),
+                    );
+                    group.scope(|ui| {
+                        let w = &mut ui.visuals_mut().widgets;
+                        for w in [&mut w.inactive, &mut w.hovered, &mut w.active, &mut w.open] {
+                            w.weak_bg_fill = Color32::TRANSPARENT;
+                            w.bg_stroke = Stroke::NONE;
+                        }
+                        ComboBox::from_id_salt("filter")
+                            .width(110.)
+                            .truncate()
+                            .selected_text(match filter.as_str() {
+                                "" => "Name",
+                                ANY => "Any property",
+                                k => k,
+                            })
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(filter, String::new(), "Name");
+                                ui.selectable_value(filter, ANY.into(), "Any property");
+                                let mut keys = keys(&self.idx);
+                                keys.extend(v.columns.iter().cloned());
+                                for k in keys {
+                                    ui.selectable_value(filter, k.clone(), k);
+                                }
+                            });
+                    });
+                    let x = r.left() + 118.;
+                    line(ui.painter(), pos2(x, r.top()), pos2(x, r.bottom()), LINE);
+                    group.place(
+                        Rect::from_min_max(
+                            pos2(x + 10., r.top()),
+                            r.right_bottom() - vec2(32., 0.),
+                        ),
+                        TextEdit::singleline(contains)
+                            .hint_text(RichText::new("Contains…").color(MUTED))
+                            .font(font(14.))
+                            .vertical_align(Align::Center)
+                            .frame(false)
+                            .margin(0),
+                    );
+                    if (extra || !contains.is_empty())
+                        && tool(
+                            &mut group,
+                            r.right_center() - vec2(17., 0.),
+                            "close",
+                            if extra {
+                                "Remove filter"
+                            } else {
+                                "Clear filter"
+                            },
+                            MUTED,
+                        )
+                        .clicked()
+                    {
+                        remove = Some(i);
+                    }
+                }
+                match remove {
+                    Some(0) if extra => (v.filter, v.contains) = v.more.remove(0),
+                    Some(0) => v.contains.clear(),
+                    Some(i) => {
+                        v.more.remove(i - 1);
+                    }
+                    None => {}
+                }
+                if ui.button("+ Filter").clicked() {
+                    v.more.push((ANY.into(), String::new()));
                 }
                 let columns = ui.button("Columns");
                 Popup::from_toggle_button_response(&columns)
@@ -317,14 +368,8 @@ impl App {
                     .show(|ui| {
                         ui.set_width(276.);
                         ui.spacing_mut().item_spacing.y = 6.;
-                        let keys: BTreeSet<_> = self
-                            .idx
-                            .notes
-                            .values()
-                            .flat_map(|e| e.properties.fields.keys())
-                            .chain(v.columns.iter())
-                            .cloned()
-                            .collect();
+                        let mut keys = keys(&self.idx);
+                        keys.extend(v.columns.iter().cloned());
                         let has_keys = !keys.is_empty();
                         for k in keys {
                             let mut on = v.columns.contains(&k);
@@ -333,10 +378,6 @@ impl App {
                                     v.columns.push(k)
                                 } else {
                                     v.columns.retain(|c| c != &k);
-                                    if v.filter == k {
-                                        v.filter.clear();
-                                        v.contains.clear();
-                                    }
                                     if v.sort == k {
                                         v.sort.clear();
                                         v.descending = false;
@@ -568,6 +609,18 @@ mod tests {
         v.toggle("views");
         assert_eq!(v.rows(&idx), ["Work/A.md", "Work/Sub/B.md"]);
         v.contains = "Published".into();
+        assert!(v.rows(&idx).is_empty());
+        idx.insert("Work/C.md", "---\nplace: Riga\n---\n".into());
+        v.filter = ANY.into();
+        for q in ["PLAC", "riga"] {
+            v.contains = q.into();
+            assert_eq!(v.rows(&idx), ["Work/C.md"]);
+        }
+        // Every filter must match, and one without text is ignored.
+        v.contains = "draft".into();
+        v.more = vec![("views".into(), "100".into()), ("".into(), "".into())];
+        assert_eq!(v.rows(&idx), ["Work/A.md"]);
+        v.more[1].1 = "b".into();
         assert!(v.rows(&idx).is_empty());
     }
     #[test]
