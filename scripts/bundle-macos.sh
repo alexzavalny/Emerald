@@ -50,3 +50,13 @@ fi
 rsync -ac --delete "$bundle/" "$installed/"
 codesign --verify --strict "$installed"
 echo "Installed $installed"
+
+command=$HOME/.local/bin/emerald
+if [ -e "$command" ] && ! grep -q "$installed" "$command"; then
+    echo "Skipped the CLI: $command belongs to something else" >&2
+    exit 0
+fi
+mkdir -p "$HOME/.local/bin"
+printf '#!/bin/sh\nexec %s/Contents/MacOS/Emerald cli "$@"\n' "$installed" > "$command"
+chmod 755 "$command"
+echo "Installed $command"

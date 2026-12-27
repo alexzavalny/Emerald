@@ -53,6 +53,21 @@ Open **Settings** with **⌘ ,** or from the **…** menu. Turn **Glass sidebar*
 
 Type **/ai** and press **Enter** on a new line, or choose **AI Generate** from a block’s six-dot menu. Enter a prompt or choose a suggestion. Generate sends the prompt and the current block’s text to GPT-5.4 mini with `store: false`. Descendants and the rest of the vault stay local. Review the preview, regenerate, or insert Markdown as one undoable edit. Closing a running request discards its result and may still incur charges.
 
+## Command line
+
+`emerald` lets scripts and coding agents work with the vault last opened in the app. The build script installs it at `~/.local/bin/emerald`. It works whether or not Emerald is running.
+
+```sh
+emerald search weekend riga
+emerald read "Weekend hike"
+emerald create "Projects/New idea" "First line"
+git log -5 --oneline | emerald append "Work log" -
+emerald edit "Weekend hike" "- [ ] Charge the camera" "- [x] Charge the camera"
+emerald set "Weekend hike" status Done
+```
+
+Run `emerald --help` for every command. Use `--vault DIR` before the command for another folder. Results go to standard output. Errors go to standard error with exit status 1. Writes never overwrite a change made in the meantime. The app shows them when it regains focus or after **⌘ R**.
+
 ## Shortcuts
 
 | Keys | Action |

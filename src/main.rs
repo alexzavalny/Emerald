@@ -1,4 +1,5 @@
 mod ai;
+mod cli;
 mod document;
 mod editor;
 mod glass;
@@ -27,6 +28,10 @@ use style::*;
 use vault::{HOME, Index, folder, title};
 
 fn main() -> eframe::Result {
+    let mut args = std::env::args_os().skip(1);
+    if args.next().is_some_and(|a| a == "cli") {
+        std::process::exit(cli::run(args));
+    }
     let opts = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
             .with_inner_size([1280., 820.])
