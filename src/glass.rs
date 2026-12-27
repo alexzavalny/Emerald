@@ -30,3 +30,8 @@ pub fn install(window: &impl HasWindowHandle) {
     // A subview would cover the OpenGL content, so the blur goes behind it as a sibling.
     parent.addSubview_positioned_relativeTo(&blur, NSWindowOrderingMode::Below, Some(view));
 }
+
+/// The system's Reduce Motion setting.
+pub fn reduce_motion() -> bool {
+    NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion()
+}

@@ -1178,3 +1178,51 @@ fn query_new_note_popup_takes_typing_immediately() {
     assert!(root.path().join("Pilot.md").exists());
     assert!(t.app.active_query.is_some());
 }
+
+#[test]
+fn panels_slide_and_the_note_wraps_once() {
+    let root = tempfile::tempdir().unwrap();
+    vault::create(root.path(), "A.md", b"Sliding text").unwrap();
+    let mut t = UiTest::open(root.path());
+    assert!(t.app.open("A.md", true));
+    t.frame(vec![]);
+    // Left edge and wrap width of the note text as painted.
+    let paint = |t: &mut UiTest| {
+        let raw = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900., 820.))),
+            ..Default::default()
+        };
+        let out = t.ctx.run(raw, |ctx| {
+            t.app.update(ctx, &mut eframe::Frame::_new_kittest())
+        });
+        out.shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Text(s) if s.galley.text() == "Sliding text" => {
+                    Some((s.pos.x, s.galley.job.wrap.max_width))
+                }
+                _ => None,
+            })
+            .unwrap()
+    };
+    let settle = |t: &mut UiTest, hide: bool| {
+        let from = paint(t);
+        t.app.prefs.hide_left = hide;
+        let frames: Vec<_> = (0..30).map(|_| paint(t)).collect();
+        (from, frames)
+    };
+    settle(&mut t, false);
+    for hide in [true, false] {
+        let (from, frames) = settle(&mut t, hide);
+        let to = frames[29];
+        assert_ne!(from, to);
+        assert!(frames.iter().all(|f| f.1 == to.1), "{frames:?}");
+        let steps = frames.windows(2).filter(|w| w[0].0 != w[1].0).count();
+        assert!(steps > 5, "{frames:?}");
+        assert!(
+            frames
+                .windows(2)
+                .all(|w| (w[1].0 < w[0].0) == hide || w[0].0 == w[1].0)
+        );
+    }
+}

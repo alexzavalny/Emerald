@@ -53,6 +53,9 @@ fn main() -> eframe::Result {
         Box::new(|cc| {
             setup(&cc.egui_ctx);
             glass::install(cc);
+            if glass::reduce_motion() {
+                cc.egui_ctx.style_mut(|s| s.animation_time = 0.);
+            }
             Ok(Box::new(App::new(
                 &cc.egui_ctx,
                 std::env::args_os().nth(1).map(PathBuf::from),

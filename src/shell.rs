@@ -55,9 +55,30 @@ impl App {
             .frame(Frame::new().fill(Color32::TRANSPARENT))
             .show(ctx, |ui| {
                 let mut r = ui.max_rect();
-                let show_left = !self.prefs.hide_left;
-                if show_left {
-                    let left = r.with_max_x(r.left() + if r.width() > 1100. { 242. } else { 216. });
+                let time = ui.style().animation_time * 2.;
+                let slide = |key: &'static str, open| {
+                    ctx.animate_bool_with_time_and_easing(
+                        key.into(),
+                        open,
+                        time,
+                        emath::easing::cubic_out,
+                    )
+                };
+                let left_width = if r.width() > 1100. { 242. } else { 216. };
+                // Width right of the sidebar once the slide ends.
+                let mut room = r.width();
+                if !self.prefs.hide_left {
+                    room -= left_width + 1.;
+                }
+                let details = !self.prefs.hide_right && room >= 750.;
+                let side_width = if room >= 1000. { 254. } else { 224. };
+                let left_shown = slide("slide sidebar", !self.prefs.hide_left);
+                let side_shown = slide("slide details", details);
+                if left_shown > 0. {
+                    let left = Rect::from_min_size(
+                        r.min - vec2(left_width * (1. - left_shown), 0.),
+                        vec2(left_width, r.height()),
+                    );
                     let fill = if self.prefs.solid_sidebar {
                         SIDE
                     } else {
@@ -68,12 +89,12 @@ impl App {
                     r.min.x = left.right();
                 }
                 ui.painter().rect_filled(r, 0., BG);
-                if show_left {
+                if left_shown > 0. {
                     line(ui.painter(), r.left_top(), r.left_bottom(), LINE);
                     r.min.x += 1.;
                 }
                 let top = r.with_max_y(r.top() + 50.);
-                self.toolbar(&mut child(ui, "bar", top), show_left);
+                self.toolbar(&mut child(ui, "bar", top), left_shown);
                 line(ui.painter(), top.left_bottom(), top.right_bottom(), LINE);
                 r.min.y = top.bottom() + 1.;
                 if !self.error.is_empty() && self.dialog.is_none() {
@@ -164,9 +185,13 @@ impl App {
                     }
                     return;
                 }
-                if !self.prefs.hide_right && r.width() >= 750. {
-                    let side =
-                        r.with_min_x(r.right() - if r.width() >= 1000. { 254. } else { 224. });
+                let side_now =
+                    ctx.animate_value_with_time("details width".into(), side_width, time);
+                if side_shown > 0. {
+                    let side = Rect::from_min_size(
+                        pos2(r.right() - side_now * side_shown, r.top()),
+                        vec2(side_now, r.height()),
+                    );
                     ui.painter().rect_filled(side, 0., rgb(0x15181d));
                     self.inspector(&mut child(ui, "inspector", side));
                     line(ui.painter(), side.left_top(), side.left_bottom(), LINE);
@@ -175,7 +200,16 @@ impl App {
                 if self.editor.jump.is_some() && self.editor.source.is_some() {
                     self.editor.toggle_source();
                 }
-                let mut edit = child(ui, "note", r);
+                // The note takes its final width at once, so text wraps once instead of on every frame.
+                if details {
+                    room -= side_width + 1.;
+                }
+                let note = Rect::from_min_size(
+                    pos2((r.center().x - room / 2.).round(), r.top()),
+                    vec2(room, r.height()),
+                );
+                let mut edit = child(ui, "note", note);
+                edit.set_clip_rect(r);
                 if let Some(a) =
                     self.editor
                         .show(&mut edit, &self.prefs.root, &self.prefs.current, &self.idx)
@@ -580,16 +614,18 @@ impl App {
         }
     }
 
-    fn toolbar(&mut self, ui: &mut Ui, show_left: bool) {
+    fn toolbar(&mut self, ui: &mut Ui, left_shown: f32) {
         let r = ui.max_rect();
         drag(ui, r);
         let mut l = r.left_center() + vec2(26., 0.);
-        if !show_left {
-            l.x += 77.;
-            if tool(ui, l, "side", "Show sidebar", MUTED).clicked() {
+        let hidden = 1. - left_shown;
+        if hidden > 0. {
+            // Clears the window buttons as the sidebar leaves.
+            l.x += 77. * hidden;
+            if tool(ui, l, "side", "Show sidebar", MUTED.gamma_multiply(hidden)).clicked() {
                 self.prefs.hide_left = false;
             }
-            l.x += 37.;
+            l.x += 37. * hidden;
         }
         let right = r.right_center() - vec2(26., 0.);
         if tool(
