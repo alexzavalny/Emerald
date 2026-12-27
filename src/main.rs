@@ -1,6 +1,7 @@
 mod ai;
 mod document;
 mod editor;
+mod glass;
 mod graph;
 mod inline;
 mod properties;
@@ -34,6 +35,7 @@ fn main() -> eframe::Result {
             .with_title_shown(false)
             .with_titlebar_shown(false)
             .with_fullsize_content_view(true)
+            .with_transparent(true)
             .with_icon(
                 eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")).unwrap(),
             ),
@@ -45,6 +47,7 @@ fn main() -> eframe::Result {
         opts,
         Box::new(|cc| {
             setup(&cc.egui_ctx);
+            glass::install(cc);
             Ok(Box::new(App::new(
                 &cc.egui_ctx,
                 std::env::args_os().nth(1).map(PathBuf::from),
@@ -64,6 +67,7 @@ struct Prefs {
     favorites: BTreeSet<String>,
     collapsed: BTreeSet<String>,
     hide_left: bool,
+    solid_sidebar: bool,
     hide_right: bool,
 }
 fn config() -> PathBuf {
@@ -824,6 +828,9 @@ impl App {
 }
 
 impl eframe::App for App {
+    fn clear_color(&self, _: &Visuals) -> [f32; 4] {
+        [0.; 4]
+    }
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
         self.accept_scan();
         let focused = ctx.input(|i| i.focused);

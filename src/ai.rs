@@ -346,7 +346,13 @@ impl Panel {
         done
     }
 
-    pub fn show(&mut self, ctx: &Context, path: &str, editor: &mut Editor) -> bool {
+    pub fn show(
+        &mut self,
+        ctx: &Context,
+        path: &str,
+        editor: &mut Editor,
+        solid: &mut bool,
+    ) -> bool {
         let modal = Modal::new("ai".into())
             .frame(popup().corner_radius(16).inner_margin(18))
             .show(ctx, |ui| {
@@ -399,6 +405,10 @@ impl Panel {
                 .clicked();
                 ui.add_space(3.);
                 let done = if self.settings {
+                    let mut glass = !*solid;
+                    if ui.checkbox(&mut glass, "Glass sidebar").changed() {
+                        *solid = !glass;
+                    }
                     self.credentials(ui)
                 } else {
                     self.compose(ui, path, editor)

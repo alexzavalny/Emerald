@@ -52,16 +52,25 @@ fn button(ui: &mut Ui, r: Rect, label: &str, color: Color32) -> bool {
 impl App {
     pub fn shell(&mut self, ctx: &Context) {
         CentralPanel::default()
-            .frame(Frame::new().fill(BG))
+            .frame(Frame::new().fill(Color32::TRANSPARENT))
             .show(ctx, |ui| {
                 let mut r = ui.max_rect();
                 let show_left = !self.prefs.hide_left;
                 if show_left {
                     let left = r.with_max_x(r.left() + if r.width() > 1100. { 242. } else { 216. });
-                    ui.painter().rect_filled(left, 0., SIDE);
+                    let fill = if self.prefs.solid_sidebar {
+                        SIDE
+                    } else {
+                        SIDE.gamma_multiply(0.55)
+                    };
+                    ui.painter().rect_filled(left, 0., fill);
                     self.sidebar(&mut child(ui, "sidebar", left));
-                    line(ui.painter(), left.right_top(), left.right_bottom(), LINE);
-                    r.min.x = left.right() + 1.;
+                    r.min.x = left.right();
+                }
+                ui.painter().rect_filled(r, 0., BG);
+                if show_left {
+                    line(ui.painter(), r.left_top(), r.left_bottom(), LINE);
+                    r.min.x += 1.;
                 }
                 let top = r.with_max_y(r.top() + 50.);
                 self.toolbar(&mut child(ui, "bar", top), show_left);
@@ -201,7 +210,12 @@ impl App {
                 }
             });
         if let Some(panel) = &mut self.ai {
-            if panel.show(ctx, &self.prefs.current, &mut self.editor) {
+            if panel.show(
+                ctx,
+                &self.prefs.current,
+                &mut self.editor,
+                &mut self.prefs.solid_sidebar,
+            ) {
                 self.ai = None;
             }
         } else if let Some(d) = self.dialog {

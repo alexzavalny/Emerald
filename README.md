@@ -49,7 +49,7 @@ Tables are saved as Markdown with a header row. You can type a vertical bar dire
 
 ## AI Generate
 
-Open **Settings** with **⌘ ,** or from the **…** menu. Save, replace, or remove your OpenAI API key in macOS Keychain. API usage is billed separately.
+Open **Settings** with **⌘ ,** or from the **…** menu. Turn **Glass sidebar** off for a solid left panel. Save, replace, or remove your OpenAI API key in macOS Keychain. API usage is billed separately.
 
 Type **/ai** and press **Enter** on a new line, or choose **AI Generate** from a block’s six-dot menu. Enter a prompt or choose a suggestion. Generate sends the prompt and the current block’s text to GPT-5.4 mini with `store: false`. Descendants and the rest of the vault stay local. Review the preview, regenerate, or insert Markdown as one undoable edit. Closing a running request discards its result and may still incur charges.
 
