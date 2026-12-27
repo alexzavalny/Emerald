@@ -1160,3 +1160,21 @@ fn inline_property_entry_and_cancel() {
         "---\nStatus: \"Ready\"\n---\nKeep this body"
     );
 }
+
+#[test]
+fn query_new_note_popup_takes_typing_immediately() {
+    let root = tempfile::tempdir().unwrap();
+    vault::create(root.path(), "A.md", b"Home").unwrap();
+    let mut t = UiTest::open(root.path());
+    t.app.prompt(Dialog::Query, "Episodes");
+    assert!(t.app.submit(&t.ctx));
+    t.app.dialog = None;
+    t.frame(vec![]);
+    t.frame(vec![]);
+    t.click(pos2(1200., 87.)); // + New note
+    t.frame(vec![]);
+    t.type_text("Pilot");
+    t.key(Key::Enter, Modifiers::NONE);
+    assert!(root.path().join("Pilot.md").exists());
+    assert!(t.app.active_query.is_some());
+}

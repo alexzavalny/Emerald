@@ -171,12 +171,33 @@ impl App {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(title(&b.path)).font(bold(30.)).color(TEXT));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.menu_button(RichText::new("+ New note").color(MINT), |ui| {
-                        let field =
-                            ui.add(TextEdit::singleline(&mut b.new_name).hint_text("Note name"));
-                        if ui.button("Create").clicked()
-                            || (field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)))
-                        {
+                    let new = ui.add(
+                        Button::new(RichText::new("+ New note").size(14.).color(MINT))
+                            .fill(SURFACE)
+                            .stroke(Stroke::new(1.0_f32, LINE))
+                            .corner_radius(8)
+                            .min_size(vec2(0., 32.)),
+                    );
+                    let menu = Popup::from_toggle_button_response(&new)
+                        .frame(popup().inner_margin(12))
+                        .width(300.)
+                        .close_behavior(PopupCloseBehavior::CloseOnClickOutside);
+                    menu.show(|ui| {
+                        ui.set_width(276.);
+                        ui.spacing_mut().item_spacing.y = 10.;
+                        let field = input(
+                            ui,
+                            TextEdit::singleline(&mut b.new_name)
+                                .hint_text(RichText::new("Note name").color(MUTED)),
+                        );
+                        let enter = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                        if ui.memory(|m| m.focused().is_none()) {
+                            field.request_focus();
+                        }
+                        let create = ui
+                            .vertical_centered_justified(|ui| primary(ui, "Create"))
+                            .inner;
+                        if create.clicked() || enter {
                             let mut create = || -> io::Result<String> {
                                 let mut path = vault::note_path(&b.new_name)?;
                                 if !b.view.folder.is_empty() {
@@ -207,8 +228,21 @@ impl App {
             });
             ui.add_space(14.);
             let v = &mut b.view;
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(9., 6.);
+            let toolbar = ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(8., 8.);
+                // One height for every control keeps the row aligned.
+                ui.spacing_mut().interact_size.y = 32.;
+                ui.style_mut()
+                    .text_styles
+                    .insert(TextStyle::Button, font(14.));
+                let w = &mut ui.visuals_mut().widgets;
+                for w in [&mut w.inactive, &mut w.hovered, &mut w.active, &mut w.open] {
+                    w.corner_radius = 8.into();
+                    w.expansion = 0.;
+                    w.weak_bg_fill = SURFACE;
+                    w.bg_stroke = Stroke::new(1.0_f32, LINE);
+                }
+                w.hovered.weak_bg_fill = HOVER;
                 ComboBox::from_id_salt("folder")
                     .selected_text(if v.folder.is_empty() {
                         "All folders"
@@ -221,25 +255,58 @@ impl App {
                             ui.selectable_value(&mut v.folder, f.clone(), f);
                         }
                     });
-                ui.colored_label(MUTED, "Filter");
-                ComboBox::from_id_salt("filter")
-                    .selected_text(if v.filter.is_empty() {
-                        "Name"
-                    } else {
-                        &v.filter
-                    })
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut v.filter, String::new(), "Name");
-                        for k in &v.columns {
-                            ui.selectable_value(&mut v.filter, k.clone(), k);
-                        }
-                    });
-                ui.add(
-                    TextEdit::singleline(&mut v.contains)
-                        .hint_text("Contains…")
-                        .desired_width(140.),
+                // A fixed box keeps the field picker and its text together when the row wraps.
+                let (r, _) = ui.allocate_exact_size(vec2(320., 32.), Sense::hover());
+                ui.painter()
+                    .rect(r, 8, SIDE, (1., LINE), StrokeKind::Inside);
+                let mut group = ui.new_child(
+                    UiBuilder::new()
+                        .id_salt("filter")
+                        .max_rect(r)
+                        .layout(Layout::left_to_right(Align::Center)),
                 );
-                if !v.contains.is_empty() && ui.small_button("×").clicked() {
+                group.scope(|ui| {
+                    let w = &mut ui.visuals_mut().widgets;
+                    for w in [&mut w.inactive, &mut w.hovered, &mut w.active, &mut w.open] {
+                        w.weak_bg_fill = Color32::TRANSPARENT;
+                        w.bg_stroke = Stroke::NONE;
+                    }
+                    ComboBox::from_id_salt("filter")
+                        .width(110.)
+                        .truncate()
+                        .selected_text(if v.filter.is_empty() {
+                            "Name"
+                        } else {
+                            &v.filter
+                        })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut v.filter, String::new(), "Name");
+                            for k in &v.columns {
+                                ui.selectable_value(&mut v.filter, k.clone(), k);
+                            }
+                        });
+                });
+                let x = r.left() + 118.;
+                line(ui.painter(), pos2(x, r.top()), pos2(x, r.bottom()), LINE);
+                group.place(
+                    Rect::from_min_max(pos2(x + 10., r.top()), r.right_bottom() - vec2(32., 0.)),
+                    TextEdit::singleline(&mut v.contains)
+                        .hint_text(RichText::new("Contains…").color(MUTED))
+                        .font(font(14.))
+                        .vertical_align(Align::Center)
+                        .frame(false)
+                        .margin(0),
+                );
+                if !v.contains.is_empty()
+                    && tool(
+                        &mut group,
+                        r.right_center() - vec2(17., 0.),
+                        "close",
+                        "Clear filter",
+                        MUTED,
+                    )
+                    .clicked()
+                {
                     v.contains.clear()
                 }
                 let columns = ui.button("Columns");
@@ -286,12 +353,22 @@ impl App {
                             v.columns.push(k)
                         }
                     });
+                let rows = v.rows(&self.idx);
+                let noun = if rows.len() == 1 { "note" } else { "notes" };
+                ui.add_space(4.);
+                ui.label(
+                    RichText::new(format!("{} {noun}", rows.len()))
+                        .size(14.)
+                        .color(MUTED),
+                );
+                rows
             });
-            ui.add_space(16.);
-            let rows = v.rows(&self.idx);
-            ui.colored_label(MUTED, format!("{} notes", rows.len()));
-            ui.add_space(8.);
+            let rows = toolbar.inner;
+            ui.add_space(18.);
+            // Stretch the columns to fill the pane. Scroll sideways once they no longer fit.
             let width = 260. + v.columns.len() as f32 * 175.;
+            let scale = ((ui.available_width() - 1.) / width).max(1.);
+            let (width, name_width, column) = (width * scale, 260. * scale, 175. * scale);
             ScrollArea::horizontal()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
@@ -308,23 +385,28 @@ impl App {
                             } else {
                                 "  ↑"
                             };
-                            let caption = RichText::new(format!("  {label}{arrow}"))
-                                .color(if v.sort == key { MINT } else { BODY })
-                                .font(bold(15.));
-                            if ui
-                                .add_sized(
-                                    [if key.is_empty() { 260. } else { 175. }, 34.],
-                                    Button::new(caption)
-                                        .truncate()
-                                        .fill(SURFACE)
-                                        .corner_radius(0.),
-                                )
-                                .clicked()
-                            {
+                            let w = if key.is_empty() { name_width } else { column };
+                            let (r, _) = ui.allocate_exact_size(vec2(w, 32.), Sense::hover());
+                            let head = click(ui, r, &format!("Sort by {label}"));
+                            text(
+                                &ui.painter().with_clip_rect(r.shrink(4.)),
+                                r.left_center() + vec2(10., 0.),
+                                &format!("{label}{arrow}"),
+                                bold(13.),
+                                if v.sort == key {
+                                    MINT
+                                } else if head.hovered() {
+                                    TEXT
+                                } else {
+                                    MUTED
+                                },
+                            );
+                            if head.clicked() {
                                 sort = Some(key.to_owned())
                             }
                         }
                     });
+                    rule(ui, 0.);
                     if let Some(k) = sort {
                         v.toggle(&k)
                     }
@@ -345,11 +427,18 @@ impl App {
                                     ui.painter().rect_filled(rect, 4., HOVER);
                                 }
                                 line(ui.painter(), rect.left_bottom(), rect.right_bottom(), LINE);
-                                let mut r = rect.with_max_x(rect.left() + 260.);
+                                let mut r = rect.with_max_x(rect.left() + name_width);
                                 let name = click(ui, r, "Open note").on_hover_text(path);
+                                icon(
+                                    ui.painter(),
+                                    r.left_center() + vec2(18., 0.),
+                                    16.,
+                                    if name.hovered() { MINT } else { DIM },
+                                    "file",
+                                );
                                 text(
                                     &ui.painter().with_clip_rect(r.shrink(4.)),
-                                    r.left_center() + vec2(10., 0.),
+                                    r.left_center() + vec2(34., 0.),
                                     title(path),
                                     font(16.),
                                     if name.hovered() { MINT } else { TEXT },
@@ -358,8 +447,7 @@ impl App {
                                     open = Some(path.clone());
                                 }
                                 for k in &v.columns {
-                                    r = Rect::from_min_size(r.right_top(), vec2(175., 38.));
-                                    line(ui.painter(), r.left_top(), r.left_bottom(), LINE);
+                                    r = Rect::from_min_size(r.right_top(), vec2(column, 38.));
                                     let s = value(path, e, k);
                                     if let Some(d) =
                                         b.draft.as_mut().filter(|d| d.path == *path && d.key == *k)
@@ -367,7 +455,11 @@ impl App {
                                         visible = true;
                                         let field = ui.place(
                                             r.shrink(2.),
-                                            TextEdit::singleline(&mut d.input).id_salt((path, k)),
+                                            TextEdit::singleline(&mut d.input)
+                                                .id_salt((path, k))
+                                                .font(font(15.))
+                                                .vertical_align(Align::Center)
+                                                .margin(Margin::symmetric(8, 0)),
                                         );
                                         if std::mem::take(&mut d.first) {
                                             field.request_focus();
@@ -386,6 +478,14 @@ impl App {
                                         ui.data_mut(|d| {
                                             d.insert_temp(Id::new(("query-cell", path, k)), r)
                                         });
+                                        if cell.hovered() {
+                                            ui.painter().rect_stroke(
+                                                r.shrink(2.),
+                                                4,
+                                                (1., rgb(0x414852)),
+                                                StrokeKind::Inside,
+                                            );
+                                        }
                                         let label = if s.is_empty() { "—" } else { s };
                                         text(
                                             &ui.painter().with_clip_rect(r.shrink(4.)),

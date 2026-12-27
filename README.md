@@ -49,7 +49,7 @@ Tables are saved as Markdown with a header row. You can type a vertical bar dire
 
 ## AI Generate
 
-Open **Settings** with **⌘ ,** or from the **…** menu. Turn **Glass sidebar** off for a solid left panel. Save, replace, or remove your OpenAI API key in macOS Keychain. API usage is billed separately.
+Open **Settings** with **⌘ ,** or from the **…** menu. Turn **Glass sidebar** off for a solid left panel. Save, replace, or remove your OpenAI API key in macOS Keychain. Emerald reads the key only when you generate text. API usage is billed separately.
 
 Type **/ai** and press **Enter** on a new line, or choose **AI Generate** from a block’s six-dot menu. Enter a prompt or choose a suggestion. Generate sends the prompt and the current block’s text to GPT-5.4 mini with `store: false`. Descendants and the rest of the vault stay local. Review the preview, regenerate, or insert Markdown as one undoable edit. Closing a running request discards its result and may still incur charges.
 
@@ -101,4 +101,4 @@ cargo clippy --locked --all-targets --release -- -D warnings
 sh scripts/bundle-macos.sh
 ```
 
-The optional path may also point to a Markdown file. Explicit paths leave the normal vault preference alone. Use `sh scripts/bundle-macos.sh` for every app build. It creates and signs `dist/Emerald.app`, installs it in `/Applications`, and verifies the installed signature. Restart Emerald to load the new build. Plain Cargo commands only build the Rust binary. The build is for local use and has not been notarized.
+The optional path may also point to a Markdown file. Explicit paths leave the normal vault preference alone. Use `sh scripts/bundle-macos.sh` for every app build. It creates `dist/Emerald.app`, signs it with your Apple Development or Developer ID certificate (ad hoc if there is none, in which case Keychain asks for access again after each build), installs it in `/Applications`, and verifies the installed signature. Restart Emerald to load the new build. Plain Cargo commands only build the Rust binary. The build is for local use and has not been notarized.

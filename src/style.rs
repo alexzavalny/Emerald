@@ -377,3 +377,29 @@ pub fn popup() -> Frame {
             color: Color32::from_black_alpha(85),
         })
 }
+
+pub fn input(ui: &mut Ui, edit: TextEdit) -> Response {
+    Frame::new()
+        .fill(BG)
+        .stroke(Stroke::new(1.0_f32, rgb(0x414852)))
+        .corner_radius(10)
+        .inner_margin(Margin::symmetric(13, 12))
+        .show(ui, |ui| {
+            ui.add(
+                edit.frame(false)
+                    .margin(0)
+                    .desired_width(f32::INFINITY)
+                    .font(font(16.)),
+            )
+        })
+        .inner
+}
+
+pub fn primary(ui: &mut Ui, label: &str) -> Response {
+    ui.add(
+        Button::new(RichText::new(label).font(bold(14.)).color(BG))
+            .fill(MINT)
+            .corner_radius(8)
+            .min_size(vec2(104., 32.)),
+    )
+}

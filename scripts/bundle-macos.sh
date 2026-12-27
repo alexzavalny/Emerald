@@ -35,7 +35,10 @@ PYTHON
 cp scripts/Info.plist "$bundle/Contents/"
 cp target/release/emerald "$bundle/Contents/MacOS/Emerald.new"
 mv "$bundle/Contents/MacOS/Emerald.new" "$bundle/Contents/MacOS/Emerald"
-codesign --force --sign - "$bundle"
+# Keychain ties access to the signature. An ad hoc one changes with every build and prompts again.
+identity=$(security find-identity -v -p codesigning | awk '/Apple Development|Developer ID Application/ {print $2; exit}')
+[ -n "$identity" ] || echo "No signing certificate: Keychain will ask for access after each build" >&2
+codesign --force --sign "${identity:--}" "$bundle"
 codesign --verify --strict "$bundle"
 
 installed=/Applications/Emerald.app
