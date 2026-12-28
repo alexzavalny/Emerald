@@ -1206,7 +1206,7 @@ impl Editor {
             }
         }
         ui.add_space(13.);
-        self.changed |= props.show(ui, crlf, &mut self.property_draft);
+        self.changed |= crate::properties::show(props, ui, crlf, &mut self.property_draft);
         res.clicked()
     }
 

@@ -1,0 +1,63 @@
+name: Emerald
+options:
+  bundleIdPrefix: app.emerald
+  deploymentTarget:
+    iOS: "17.0"
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    CODE_SIGN_STYLE: Automatic
+targets:
+  Emerald:
+    type: application
+    platform: iOS
+    sources:
+      - Emerald
+      - path: Generated/emerald_ios.swift
+        optional: true
+    preBuildScripts:
+      - name: Build Rust core
+        script: sh "$SRCROOT/build-rust.sh"
+        basedOnDependencyAnalysis: false
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.emerald.notebook.ios
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        # Cargo reads and writes outside the build folder.
+        ENABLE_USER_SCRIPT_SANDBOXING: NO
+        # The Rust library is built for arm64 only.
+        ARCHS: arm64
+        SWIFT_INCLUDE_PATHS: $(SRCROOT)/Generated
+        OTHER_LDFLAGS: -lemerald_ios
+    info:
+      path: Generated/Info.plist
+      properties:
+        CFBundleDisplayName: Emerald
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        UILaunchScreen: {}
+        # Shows the on-device vault in the Files app.
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
+        UISupportedInterfaceOrientations~ipad: [UIInterfaceOrientationPortrait, UIInterfaceOrientationPortraitUpsideDown, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
+  EmeraldUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources: [UITests]
+    dependencies:
+      - target: Emerald
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+schemes:
+  Emerald:
+    build:
+      targets:
+        Emerald: all
+        EmeraldUITests: [test]
+    test:
+      targets: [EmeraldUITests]

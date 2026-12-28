@@ -7,15 +7,13 @@ mod graph;
 mod inline;
 mod properties;
 mod queries;
-mod search;
 mod shell;
 mod style;
-mod table;
 mod tabs;
-mod vault;
 
 use editor::{Action, Editor};
 use eframe::egui::*;
+use emerald_core::{search, table, vault};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -42,7 +40,8 @@ fn main() -> eframe::Result {
             .with_fullsize_content_view(true)
             .with_transparent(true)
             .with_icon(
-                eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")).unwrap(),
+                eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/icon.png"))
+                    .unwrap(),
             ),
         centered: true,
         ..Default::default()

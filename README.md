@@ -102,6 +102,22 @@ Click the title to rename or move a note. The **…** menu also offers a copy, F
 - Deleted notes move to the vault’s hidden `.trash` folder. In Finder press **⇧ ⌘ .** to show hidden files, then move the note back. Renaming and trashing require a filesystem supporting hard links.
 - This MVP has no sync service, plugin runtime, or database. Opening an existing folder edits its files directly.
 
+## iPhone and iPad
+
+The iOS app is a small companion: browse folders, search, create notes, read them formatted and edit them as plain Markdown. Tap a checkbox to tick it, a link to open that note, or **Edit** to change the text. It uses the same Rust core as the Mac app for files and search. Block editing, tables, queries, the graph, renaming and deleting are on the Mac only.
+
+Notes live in the app's own folder, visible in Files under **On My iPhone → Emerald**. To use an existing vault, such as one in iCloud Drive, open the menu and pick **Choose vault folder…**. Edits are saved after a one-second pause and when you leave the note or the app. If the note was changed elsewhere in the meantime, your version is saved next to it as `Name (conflict).md`.
+
+## Project layout
+
+| Folder | Contents |
+| --- | --- |
+| `crates/core` | Vault files, properties, links and search. No interface code |
+| `apps/macos` | The Mac app and the `emerald` command |
+| `apps/ios` | The SwiftUI app. `bridge` exposes the core to Swift through UniFFI |
+| `assets` | Icons and starter notes |
+| `scripts` | Build scripts |
+
 ## Development
 
 Use a native Rust toolchain for the Mac. On this Apple Silicon machine the system default Rust toolchain targets Intel, so select the installed arm64 toolchain when building.
@@ -110,10 +126,20 @@ Use a native Rust toolchain for the Mac. On this Apple Silicon machine the syste
 export RUSTUP_TOOLCHAIN=stable-aarch64-apple-darwin
 cargo run --locked --release
 cargo run --locked --release -- /path/to/vault
-cargo test --locked --release
+cargo test --locked --release --workspace
 cargo test --locked --release large_vault -- --ignored --nocapture
-cargo clippy --locked --all-targets --release -- -D warnings
+cargo clippy --locked --workspace --all-targets --release -- -D warnings
 sh scripts/bundle-macos.sh
 ```
 
 The optional path may also point to a Markdown file. Explicit paths leave the normal vault preference alone. Use `sh scripts/bundle-macos.sh` for every app build. It creates `dist/Emerald.app`, signs it with your Apple Development or Developer ID certificate (ad hoc if there is none, in which case Keychain asks for access again after each build), installs it in `/Applications`, and verifies the installed signature. Restart Emerald to load the new build. Plain Cargo commands only build the Rust binary. The build is for local use and has not been notarized.
+
+For iOS you need Xcode, [XcodeGen](https://github.com/yonaskolb/XcodeGen) and the Rust targets. The Xcode project is generated from `apps/ios/project.yml`, so change that file rather than the project.
+
+```sh
+rustup target add aarch64-apple-ios aarch64-apple-ios-sim --toolchain stable-aarch64-apple-darwin
+sh scripts/build-ios.sh
+open apps/ios/Emerald.xcodeproj
+```
+
+The script generates the project and checks that it compiles for a device. To run it on your iPhone, choose your team under **Signing & Capabilities** in Xcode, select the phone and press **⌘ R**. Pressing **⌘ U** runs the interface test. Xcode rebuilds the Rust code on each build.

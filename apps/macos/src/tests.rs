@@ -520,7 +520,7 @@ fn image_import_and_reopen() {
             .is_err()
     );
     assert_eq!(t.app.editor.markdown(), "Keep this paragraph");
-    let png = include_bytes!("../assets/Alpine.png");
+    let png = include_bytes!("../../../assets/Alpine.png");
     fs::write(&path, png).unwrap();
     t.app
         .editor

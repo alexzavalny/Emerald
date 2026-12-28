@@ -159,13 +159,13 @@ pub fn seed(root: &Path) -> io::Result<()> {
     create(
         root,
         "Assets/Alpine.png",
-        include_bytes!("../assets/Alpine.png"),
+        include_bytes!("../../../assets/Alpine.png"),
     )?;
     for (path, body) in [
-        (HOME, include_str!("../assets/welcome.md")),
+        (HOME, include_str!("../../../assets/welcome.md")),
         (
             "Notes/Block shortcuts.md",
-            include_str!("../assets/shortcuts.md"),
+            include_str!("../../../assets/shortcuts.md"),
         ),
         (
             "Notes/Linked thinking.md",

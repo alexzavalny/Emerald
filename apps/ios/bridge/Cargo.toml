@@ -1,0 +1,25 @@
+[package]
+name = "emerald-ios"
+version = "0.1.0"
+edition = "2024"
+description = "Exposes emerald-core to Swift"
+
+[lib]
+name = "emerald_ios"
+crate-type = ["staticlib"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bindgen.rs"
+required-features = ["bindgen"]
+
+[features]
+# Only for generating the Swift code, so the command-line parts stay out of the app.
+bindgen = ["uniffi/cli"]
+
+[dependencies]
+emerald-core = { path = "../../../crates/core" }
+uniffi = "0.30"
+
+[dev-dependencies]
+tempfile = "3"

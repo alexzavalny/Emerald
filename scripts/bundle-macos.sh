@@ -5,7 +5,7 @@ if [ -z "${RUSTUP_TOOLCHAIN:-}" ] && [ "$(uname -m)" = arm64 ] &&
     rustup toolchain list | grep -q '^stable-aarch64-apple-darwin'; then
     export RUSTUP_TOOLCHAIN=stable-aarch64-apple-darwin
 fi
-cargo build --locked --release
+cargo build --locked --release -p emerald
 bundle=dist/Emerald.app
 mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources" target/Emerald.iconset
 for size in 16 32 128 256 512; do
@@ -32,7 +32,7 @@ for size, normal, retina in [
         icons.append(chunk(tag, png.read_bytes()))
 Path(sys.argv[1]).write_bytes(chunk(b"icns", b"".join(icons)))
 PYTHON
-cp scripts/Info.plist "$bundle/Contents/"
+cp apps/macos/Info.plist "$bundle/Contents/"
 cp target/release/emerald "$bundle/Contents/MacOS/Emerald.new"
 mv "$bundle/Contents/MacOS/Emerald.new" "$bundle/Contents/MacOS/Emerald"
 # Keychain ties access to the signature. An ad hoc one changes with every build and prompts again.

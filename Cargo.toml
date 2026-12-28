@@ -1,30 +1,7 @@
-[package]
-name = "emerald"
-version = "0.1.0"
-edition = "2024"
-description = "A local, block-based Markdown notebook"
-
-[dependencies]
-eframe = { version = "0.33.3", default-features = false, features = ["default_fonts", "glow", "accesskit"] }
-rfd = "0.15"
-chrono = { version = "0.4", default-features = false, features = ["clock"] }
-tempfile = "3"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-dirs = "6"
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
-serde_yaml = "0.9"
+[workspace]
+members = ["crates/core", "apps/macos", "apps/ios/bridge"]
+default-members = ["crates/core", "apps/macos"]
+resolver = "3"
 
 [profile.release]
 strip = true
-
-[dependencies.reqwest]
-version = "0.12"
-default-features = false
-features = ["blocking", "json", "native-tls"]
-
-[target.'cfg(target_os = "macos")'.dependencies]
-security-framework = "3"
-objc2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSAccessibility", "NSAppearance", "NSGraphics", "NSResponder", "NSView", "NSVisualEffectView", "NSWorkspace"] }
-raw-window-handle = "0.6"
