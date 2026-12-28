@@ -1064,6 +1064,7 @@ name = "emerald-core"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "serde",
  "serde_json",
  "serde_yaml",
  "tempfile",
@@ -1074,6 +1075,7 @@ name = "emerald-ios"
 version = "0.1.0"
 dependencies = [
  "emerald-core",
+ "serde_json",
  "tempfile",
  "uniffi",
 ]

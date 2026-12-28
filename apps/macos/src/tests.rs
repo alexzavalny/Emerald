@@ -1064,7 +1064,7 @@ fn tree_folder_actions_preserve_unrelated_tabs() {
 }
 
 #[test]
-fn subfolder_prompt_appends_name_and_reveals_parent() {
+fn folder_prompts_ask_only_for_a_name_and_reveal_parent() {
     let root = tempfile::tempdir().unwrap();
     vault::create(root.path(), "Work/A.md", b"text").unwrap();
     let mut t = UiTest::open(root.path());
@@ -1072,10 +1072,17 @@ fn subfolder_prompt_appends_name_and_reveals_parent() {
     t.app.prompt(Dialog::Folder, "Work/");
     t.frame(vec![]);
     t.type_text("Plans");
-    assert_eq!(t.app.query, "Work/Plans");
+    assert_eq!(t.app.query, "Plans");
     assert!(t.app.submit(&t.ctx));
     assert!(root.path().join("Work/Plans").is_dir());
     assert!(!t.app.prefs.collapsed.contains("Work"));
+    t.app.prompt(Dialog::New, "Work/Plans/");
+    t.frame(vec![]);
+    assert!(!t.app.submit(&t.ctx)); // A name is required.
+    t.type_text("Trip");
+    assert_eq!(t.app.query, "Trip");
+    assert!(t.app.submit(&t.ctx));
+    assert_eq!(t.app.prefs.current, "Work/Plans/Trip.md");
 }
 
 #[test]
@@ -1273,4 +1280,46 @@ fn panels_slide_and_the_note_wraps_once() {
                 .all(|w| (w[1].0 < w[0].0) == hide || w[0].0 == w[1].0)
         );
     }
+}
+
+#[test]
+fn settings_switch_the_theme() {
+    let root = tempfile::tempdir().unwrap();
+    vault::create(root.path(), "A.md", b"Text").unwrap();
+    let mut t = UiTest::open(root.path());
+    t.app.ai = Some(ai::Panel::settings());
+    t.frame(vec![]);
+    let find = |t: &mut UiTest, label: &str| {
+        let raw = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280., 820.))),
+            ..Default::default()
+        };
+        let out = t.ctx.run(raw, |ctx| {
+            t.app.update(ctx, &mut eframe::Frame::_new_kittest())
+        });
+        out.shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Text(s) if s.galley.text() == label => {
+                    Some(s.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .unwrap()
+    };
+    let mut seen = vec![];
+    for (label, light, theme) in [
+        ("Light", Some(true), Theme::Light),
+        ("Dark", Some(false), Theme::Dark),
+        ("System", None, Theme::Dark), // The fallback without a system theme
+    ] {
+        let at = find(&mut t, label);
+        t.click(at);
+        assert_eq!(t.app.prefs.light, light);
+        assert_eq!(t.ctx.theme(), theme);
+        assert_eq!(t.ctx.style().visuals.panel_fill, color::bg());
+        seen.push(color::bg());
+    }
+    assert_ne!(seen[0], seen[1]);
+    assert_eq!(seen[1], seen[2]);
 }

@@ -1,99 +1,7 @@
 use super::*;
 use std::io;
 
-#[derive(Clone, Serialize, Deserialize, PartialEq, Default)]
-#[serde(deny_unknown_fields)]
-struct View {
-    columns: Vec<String>,
-    folder: String,
-    filter: String,
-    contains: String,
-    /// Further (key, text) filters. Absent from files that have a single filter.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    more: Vec<(String, String)>,
-    sort: String,
-    descending: bool,
-}
-
-fn value<'a>(path: &'a str, e: &'a vault::Entry, key: &str) -> &'a str {
-    if key.is_empty() {
-        title(path)
-    } else {
-        e.properties.fields.get(key).map_or("", String::as_str)
-    }
-}
-
-/// Filter key for every property. `valid_key` rejects it, so no real property can collide.
-const ANY: &str = "*";
-
-fn keys(index: &Index) -> BTreeSet<String> {
-    index
-        .notes
-        .values()
-        .flat_map(|e| e.properties.fields.keys().cloned())
-        .collect()
-}
-
-fn matches(path: &str, e: &vault::Entry, key: &str, q: &str) -> bool {
-    let has = |s: &str| s.to_lowercase().contains(q);
-    if key == ANY {
-        e.properties.fields.iter().any(|(k, v)| has(k) || has(v))
-    } else {
-        has(value(path, e, key))
-    }
-}
-
-impl View {
-    fn filters(&self) -> impl Iterator<Item = (&str, &str)> {
-        std::iter::once((&self.filter, &self.contains))
-            .chain(self.more.iter().map(|(k, q)| (k, q)))
-            .map(|(k, q)| (k.as_str(), q.as_str()))
-            .filter(|(_, q)| !q.is_empty())
-    }
-    fn rows<'a>(&self, index: &'a Index) -> Vec<&'a String> {
-        let filters: Vec<_> = self.filters().map(|(k, q)| (k, q.to_lowercase())).collect();
-        let prefix = format!("{}/", self.folder);
-        let mut rows: Vec<_> = index
-            .notes
-            .iter()
-            .filter(|(p, e)| {
-                (self.folder.is_empty() || p.starts_with(&prefix))
-                    && filters.iter().all(|(k, q)| matches(p, e, k, q))
-            })
-            .map(|(p, _)| p)
-            .collect();
-        let get = |p: &'a String| value(p, &index.notes[p], &self.sort);
-        let numeric = !self.sort.is_empty()
-            && rows
-                .iter()
-                .map(|p| get(p))
-                .filter(|s| !s.is_empty())
-                .all(|s| s.parse::<f64>().is_ok());
-        rows.sort_by(|a, b| {
-            let (a, b) = (get(a), get(b));
-            if a.is_empty() || b.is_empty() {
-                return a.is_empty().cmp(&b.is_empty());
-            }
-            let order = if numeric {
-                a.parse::<f64>()
-                    .unwrap()
-                    .total_cmp(&b.parse::<f64>().unwrap())
-            } else {
-                a.to_lowercase().cmp(&b.to_lowercase())
-            };
-            if self.descending {
-                order.reverse()
-            } else {
-                order
-            }
-        });
-        rows
-    }
-    fn toggle(&mut self, key: &str) {
-        self.descending = self.sort == key && !self.descending;
-        self.sort = key.into();
-    }
-}
+use emerald_core::query::{ANY, View, keys, value};
 
 pub struct Query {
     pub path: String,
@@ -192,12 +100,16 @@ impl App {
         let mut visible = false;
         ui.push_id(&b.path, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new(title(&b.path)).font(bold(30.)).color(TEXT));
+                ui.label(
+                    RichText::new(title(&b.path))
+                        .font(bold(30.))
+                        .color(color::text()),
+                );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let new = ui.add(
-                        Button::new(RichText::new("+ New note").size(14.).color(MINT))
-                            .fill(SURFACE)
-                            .stroke(Stroke::new(1.0_f32, LINE))
+                        Button::new(RichText::new("+ New note").size(14.).color(color::mint()))
+                            .fill(color::surface())
+                            .stroke(Stroke::new(1.0_f32, color::line()))
                             .corner_radius(8)
                             .min_size(vec2(0., 32.)),
                     );
@@ -211,7 +123,7 @@ impl App {
                         let field = input(
                             ui,
                             TextEdit::singleline(&mut b.new_name)
-                                .hint_text(RichText::new("Note name").color(MUTED)),
+                                .hint_text(RichText::new("Note name").color(color::muted())),
                         );
                         let enter = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                         if ui.memory(|m| m.focused().is_none()) {
@@ -262,10 +174,10 @@ impl App {
                 for w in [&mut w.inactive, &mut w.hovered, &mut w.active, &mut w.open] {
                     w.corner_radius = 8.into();
                     w.expansion = 0.;
-                    w.weak_bg_fill = SURFACE;
-                    w.bg_stroke = Stroke::new(1.0_f32, LINE);
+                    w.weak_bg_fill = color::surface();
+                    w.bg_stroke = Stroke::new(1.0_f32, color::line());
                 }
-                w.hovered.weak_bg_fill = HOVER;
+                w.hovered.weak_bg_fill = color::hover();
                 ComboBox::from_id_salt("folder")
                     .selected_text(if v.folder.is_empty() {
                         "All folders"
@@ -287,7 +199,7 @@ impl App {
                     // A fixed box keeps the field picker and its text together when the row wraps.
                     let (r, _) = ui.allocate_exact_size(vec2(320., 32.), Sense::hover());
                     ui.painter()
-                        .rect(r, 8, SIDE, (1., LINE), StrokeKind::Inside);
+                        .rect(r, 8, color::side(), (1., color::line()), StrokeKind::Inside);
                     let mut group = ui.new_child(
                         UiBuilder::new()
                             .id_salt(("filter", i))
@@ -319,14 +231,19 @@ impl App {
                             });
                     });
                     let x = r.left() + 118.;
-                    line(ui.painter(), pos2(x, r.top()), pos2(x, r.bottom()), LINE);
+                    line(
+                        ui.painter(),
+                        pos2(x, r.top()),
+                        pos2(x, r.bottom()),
+                        color::line(),
+                    );
                     group.place(
                         Rect::from_min_max(
                             pos2(x + 10., r.top()),
                             r.right_bottom() - vec2(32., 0.),
                         ),
                         TextEdit::singleline(contains)
-                            .hint_text(RichText::new("Contains…").color(MUTED))
+                            .hint_text(RichText::new("Contains…").color(color::muted()))
                             .font(font(14.))
                             .vertical_align(Align::Center)
                             .frame(false)
@@ -342,7 +259,7 @@ impl App {
                             } else {
                                 "Clear filter"
                             },
-                            MUTED,
+                            color::muted(),
                         )
                         .clicked()
                     {
@@ -400,7 +317,7 @@ impl App {
                 ui.label(
                     RichText::new(format!("{} {noun}", rows.len()))
                         .size(14.)
-                        .color(MUTED),
+                        .color(color::muted()),
                 );
                 rows
             });
@@ -435,11 +352,11 @@ impl App {
                                 &format!("{label}{arrow}"),
                                 bold(13.),
                                 if v.sort == key {
-                                    MINT
+                                    color::mint()
                                 } else if head.hovered() {
-                                    TEXT
+                                    color::text()
                                 } else {
-                                    MUTED
+                                    color::muted()
                                 },
                             );
                             if head.clicked() {
@@ -454,7 +371,7 @@ impl App {
                     if rows.is_empty() {
                         ui.add_space(24.);
                         ui.colored_label(
-                            MUTED,
+                            color::muted(),
                             "No matching notes. Adjust the filter or create a note.",
                         );
                     }
@@ -465,16 +382,25 @@ impl App {
                                 let e = &self.idx.notes[path];
                                 let rect = slot(ui, 38.);
                                 if ui.rect_contains_pointer(rect) {
-                                    ui.painter().rect_filled(rect, 4., HOVER);
+                                    ui.painter().rect_filled(rect, 4., color::hover());
                                 }
-                                line(ui.painter(), rect.left_bottom(), rect.right_bottom(), LINE);
+                                line(
+                                    ui.painter(),
+                                    rect.left_bottom(),
+                                    rect.right_bottom(),
+                                    color::line(),
+                                );
                                 let mut r = rect.with_max_x(rect.left() + name_width);
                                 let name = click(ui, r, "Open note").on_hover_text(path);
                                 icon(
                                     ui.painter(),
                                     r.left_center() + vec2(18., 0.),
                                     16.,
-                                    if name.hovered() { MINT } else { DIM },
+                                    if name.hovered() {
+                                        color::mint()
+                                    } else {
+                                        color::dim()
+                                    },
                                     "file",
                                 );
                                 text(
@@ -482,7 +408,11 @@ impl App {
                                     r.left_center() + vec2(34., 0.),
                                     title(path),
                                     font(16.),
-                                    if name.hovered() { MINT } else { TEXT },
+                                    if name.hovered() {
+                                        color::mint()
+                                    } else {
+                                        color::text()
+                                    },
                                 );
                                 if name.clicked() {
                                     open = Some(path.clone());
@@ -523,7 +453,7 @@ impl App {
                                             ui.painter().rect_stroke(
                                                 r.shrink(2.),
                                                 4,
-                                                (1., rgb(0x414852)),
+                                                (1., color::shade(0x414852, 0xb3bdc7)),
                                                 StrokeKind::Inside,
                                             );
                                         }
@@ -533,7 +463,11 @@ impl App {
                                             r.left_center() + vec2(10., 0.),
                                             label,
                                             font(15.),
-                                            if s.is_empty() { DIM } else { BODY },
+                                            if s.is_empty() {
+                                                color::dim()
+                                            } else {
+                                                color::body()
+                                            },
                                         );
                                         if cell.clicked() {
                                             next = Some(Cell {

@@ -53,7 +53,7 @@ fn main() -> eframe::Result {
             setup(&cc.egui_ctx);
             glass::install(cc);
             if glass::reduce_motion() {
-                cc.egui_ctx.style_mut(|s| s.animation_time = 0.);
+                cc.egui_ctx.all_styles_mut(|s| s.animation_time = 0.);
             }
             Ok(Box::new(App::new(
                 &cc.egui_ctx,
@@ -75,7 +75,15 @@ struct Prefs {
     collapsed: BTreeSet<String>,
     hide_left: bool,
     solid_sidebar: bool,
+    /// Follows the system when unset.
+    light: Option<bool>,
     hide_right: bool,
+}
+fn set_theme(ctx: &Context, light: Option<bool>) {
+    ctx.set_theme(light.map_or(ThemePreference::System, |light| {
+        Theme::from_dark_mode(!light).into()
+    }));
+    glass::set_theme(light);
 }
 fn config() -> PathBuf {
     dirs::config_dir()
@@ -143,6 +151,7 @@ impl App {
         } else {
             Prefs::default()
         };
+        set_theme(ctx, prefs.light);
         let mut error = String::new();
         if let Some(p) = path {
             let p = p.canonicalize().unwrap_or(p);
@@ -542,6 +551,8 @@ impl App {
         self.choice = 0;
         self.target = if matches!(kind, Dialog::Rename | Dialog::Delete) && !initial.is_empty() {
             initial.to_owned()
+        } else if matches!(kind, Dialog::New | Dialog::Folder) {
+            folder(initial).into()
         } else {
             self.prefs.current.clone()
         };
@@ -551,6 +562,7 @@ impl App {
             Dialog::Rename if self.target_dir => self.target.rsplit('/').next().unwrap().into(),
             Dialog::Rename => basename.into(),
             Dialog::Copy => format!("{basename} copy"),
+            Dialog::New | Dialog::Folder => initial.rsplit('/').next().unwrap().into(),
             _ => initial.into(),
         };
         if !self.failed {
@@ -610,13 +622,16 @@ impl App {
                 }
             }
         }
+        let mut name = self.query.trim().to_owned();
+        if matches!(kind, Dialog::New | Dialog::Folder) && !self.target.is_empty() {
+            name = format!("{}/{name}", self.target);
+        }
         let result = (|| -> std::io::Result<()> {
             if kind == Dialog::Query {
                 self.create_query()?;
             } else if kind == Dialog::Folder {
-                let name = self.query.trim();
-                vault::create_folder(&self.prefs.root, name)?;
-                let mut dir = folder(name);
+                vault::create_folder(&self.prefs.root, &name)?;
+                let mut dir = folder(&name);
                 while !dir.is_empty() {
                     self.prefs.collapsed.remove(dir);
                     dir = folder(dir);
@@ -646,7 +661,7 @@ impl App {
                 };
                 self.move_item(new.as_deref())?;
             } else {
-                let name = vault::note_path(&self.query)?;
+                let name = vault::note_path(&name)?;
                 let content = if kind == Dialog::Copy {
                     self.editor.markdown()
                 } else {
@@ -839,6 +854,7 @@ impl eframe::App for App {
         [0.; 4]
     }
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+        color::set(ctx.theme());
         self.accept_scan();
         let focused = ctx.input(|i| i.focused);
         if focused && !self.was_focused && self.dirty.is_none() {

@@ -548,14 +548,14 @@ impl Editor {
                             self.choice = j;
                         }
                         if self.choice == j {
-                            ui.painter().rect_filled(r, 5., ACTIVE);
+                            ui.painter().rect_filled(r, 5., color::active());
                         }
                         if matches!(symbol.as_str(), "image" | "spark" | "table") {
                             icon(
                                 ui.painter(),
                                 r.left_center() + vec2(19., 0.),
                                 18.,
-                                MINT,
+                                color::mint(),
                                 symbol,
                             );
                         } else if start == 0 {
@@ -564,14 +564,14 @@ impl Editor {
                                 Align2::CENTER_CENTER,
                                 symbol,
                                 bold(14.),
-                                MINT,
+                                color::mint(),
                             );
                         } else {
                             icon(
                                 ui.painter(),
                                 r.left_center() + vec2(18., 0.),
                                 16.,
-                                MINT,
+                                color::mint(),
                                 "file",
                             )
                         }
@@ -580,7 +580,7 @@ impl Editor {
                             r.left_center() + vec2(39., 0.),
                             label,
                             font(16.),
-                            BODY,
+                            color::body(),
                         );
                         if res.clicked() {
                             self.choice = j;
@@ -818,7 +818,7 @@ impl Editor {
             let mut job = if buf.as_str() == inline.job.text {
                 inline.job.clone()
             } else {
-                text::LayoutJob::simple(buf.as_str().into(), f.clone(), TEXT, width)
+                text::LayoutJob::simple(buf.as_str().into(), f.clone(), color::text(), width)
             };
             job.wrap.max_width = width;
             ui.fonts_mut(|f| f.layout_job(job))
@@ -958,12 +958,12 @@ impl Editor {
             r
         } else {
             let r = slot(ui, 44.);
-            ui.painter().rect_filled(r, 7., SURFACE);
+            ui.painter().rect_filled(r, 7., color::surface());
             icon(
                 ui.painter(),
                 r.left_center() + vec2(20., 0.),
                 19.,
-                MUTED,
+                color::muted(),
                 "image",
             );
             text(
@@ -971,7 +971,7 @@ impl Editor {
                 r.left_center() + vec2(40., 0.),
                 "Image unavailable · Replace image…",
                 font(15.),
-                BODY,
+                color::body(),
             );
             r
         };
@@ -985,7 +985,12 @@ impl Editor {
         let kind = b.kind();
         if kind == Kind::Divider {
             let r = slot(ui, 22.);
-            line(ui.painter(), r.left_center(), r.right_center(), LINE);
+            line(
+                ui.painter(),
+                r.left_center(),
+                r.right_center(),
+                color::line(),
+            );
             return None;
         }
         let mut inline = Inline::layout(self.display_kind(i), b.label(), ui.available_width());
@@ -1005,7 +1010,7 @@ impl Editor {
                 r.left_center(),
                 "Type / for blocks, [[ to link a note…",
                 font(17.),
-                DIM,
+                color::dim(),
             );
         }
         if let Some(mouse) = res.hover_pos().or(res.interact_pointer_pos()) {
@@ -1024,7 +1029,7 @@ impl Editor {
                 self.focus(Caret(i, cursor.index));
             }
         }
-        ui.painter().galley(r.min, galley, BODY);
+        ui.painter().galley(r.min, galley, color::body());
         None
     }
 
@@ -1041,14 +1046,25 @@ impl Editor {
             ));
         res.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, label));
         if folded || res.hovered() {
-            ui.painter()
-                .rect_filled(button, 5., if folded { ACTIVE } else { HOVER });
+            ui.painter().rect_filled(
+                button,
+                5.,
+                if folded {
+                    color::active()
+                } else {
+                    color::hover()
+                },
+            );
         }
         icon(
             ui.painter(),
             mid,
             17.,
-            if folded || res.hovered() { MINT } else { MUTED },
+            if folded || res.hovered() {
+                color::mint()
+            } else {
+                color::muted()
+            },
             if folded { "right" } else { "down" },
         );
         if res.clicked() {
@@ -1066,9 +1082,9 @@ impl Editor {
         let open = Popup::is_id_open(ui.ctx(), Popup::default_response_id(&res));
         if over || open || self.dragging == Some(i) || self.active == Some(i) {
             if res.hovered() {
-                ui.painter().rect_filled(grip, 4., HOVER);
+                ui.painter().rect_filled(grip, 4., color::hover());
             }
-            icon(ui.painter(), mid, 18., MUTED, "handle");
+            icon(ui.painter(), mid, 18., color::muted(), "handle");
         }
         if res.drag_started() && self.zoom.last() != Some(&i) {
             self.dragging = Some(i);
@@ -1156,12 +1172,12 @@ impl Editor {
         let galley = ui.painter().layout(
             vault::title(path).into(),
             bold(37.),
-            TEXT,
+            color::text(),
             (ui.available_width() - 36.).max(40.),
         );
         let r = slot(ui, galley.size().y.max(43.));
         let galley_width = galley.size().x;
-        ui.painter().galley(r.min, galley, TEXT);
+        ui.painter().galley(r.min, galley, color::text());
         let crlf = self.doc.crlf;
         let props = &mut self.doc.properties;
         let right = r.right() - 14.;
@@ -1180,9 +1196,13 @@ impl Editor {
         .on_hover_text("Rename note");
         if show {
             let add = click(ui, action, "Add property");
-            let color = if add.hovered() { MINT } else { MUTED };
+            let color = if add.hovered() {
+                color::mint()
+            } else {
+                color::muted()
+            };
             if add.hovered() {
-                ui.painter().rect_filled(action, 6., HOVER);
+                ui.painter().rect_filled(action, 6., color::hover());
             }
             icon(
                 ui.painter(),
@@ -1384,26 +1404,31 @@ impl Editor {
                         let response = click(ui, box_rect.expand(3.), "Toggle task");
                         toggle = response.clicked();
                         let color = if checked || response.hovered() {
-                            MINT
+                            color::mint()
                         } else {
-                            DIM
+                            color::dim()
                         };
                         ui.painter().rect(
                             box_rect,
                             4.,
-                            if checked { MINT } else { Color32::TRANSPARENT },
+                            if checked {
+                                color::mint()
+                            } else {
+                                Color32::TRANSPARENT
+                            },
                             Stroke::new(1.450_f32, color),
                             StrokeKind::Inside,
                         );
                         if checked {
-                            icon(ui.painter(), box_rect.center(), 15., SIDE, "check");
+                            icon(ui.painter(), box_rect.center(), 15., color::side(), "check");
                         }
                     }
                     Kind::Bullet => {
-                        ui.painter().circle_filled(p + vec2(8., 0.), 3., MINT);
+                        ui.painter()
+                            .circle_filled(p + vec2(8., 0.), 3., color::mint());
                     }
                     Kind::Number => {
-                        text(ui.painter(), p, b.prefix.trim(), font(17.), MINT);
+                        text(ui.painter(), p, b.prefix.trim(), font(17.), color::mint());
                     }
                     _ => {}
                 }
@@ -1444,9 +1469,13 @@ impl Editor {
                         Rect::from_min_size(rect.right_top() - vec2(76., 0.), vec2(76., 26.));
                     let add =
                         click(ui, button, "Insert table").on_hover_text("Insert table  /table");
-                    let color = if add.hovered() { MINT } else { MUTED };
+                    let color = if add.hovered() {
+                        color::mint()
+                    } else {
+                        color::muted()
+                    };
                     if add.hovered() {
-                        ui.painter().rect_filled(button, 5., ACTIVE);
+                        ui.painter().rect_filled(button, 5., color::active());
                     }
                     icon(
                         ui.painter(),
@@ -1474,15 +1503,18 @@ impl Editor {
                             panel,
                             6.,
                             if kind == Kind::Code {
-                                SIDE
+                                color::side()
                             } else {
-                                rgb(0x1c2a2a)
+                                color::shade(0x1c2a2a, 0xeff8f4)
                             },
                         ),
                     );
                     if kind == Kind::Quote {
-                        ui.painter()
-                            .rect_filled(panel.with_max_x(panel.left() + 3.), 2., MINT);
+                        ui.painter().rect_filled(
+                            panel.with_max_x(panel.left() + 3.),
+                            2.,
+                            color::mint(),
+                        );
                     }
                     ui.add_space(11.);
                 }
@@ -1519,7 +1551,7 @@ impl Editor {
                         let after = self.zoom.last() == Some(&i) || pos.y > r.center().y;
                         let y = if after { r.bottom() + 3. } else { r.top() - 3. };
                         ui.painter()
-                            .line_segment([pos2(x, y), pos2(r.right(), y)], (2., MINT));
+                            .line_segment([pos2(x, y), pos2(r.right(), y)], (2., color::mint()));
                         drop_at = Some(if after { self.next_visible(i) } else { i });
                     }
                 }

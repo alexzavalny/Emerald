@@ -3,6 +3,7 @@ use crate::{
     style::*,
 };
 use eframe::egui::{text::LayoutJob, *};
+use emerald_core::inline::{Span, Style, spans};
 use std::ops::Range;
 
 pub fn typography(k: Kind) -> (FontId, Color32, f32) {
@@ -13,12 +14,12 @@ pub fn typography(k: Kind) -> (FontId, Color32, f32) {
                 2 => 23.,
                 _ => 20.,
             };
-            (bold(s), TEXT, s + 6.)
+            (bold(s), color::text(), s + 6.)
         }
-        Kind::Code => (FontId::monospace(15.5), BODY, 23.),
-        Kind::Task(true) => (font(18.), MUTED, 26.),
-        Kind::Quote => (font(18.), BODY, 26.),
-        _ => (font(18.), BODY, 26.),
+        Kind::Code => (FontId::monospace(15.5), color::body(), 23.),
+        Kind::Task(true) => (font(18.), color::muted(), 26.),
+        Kind::Quote => (font(18.), color::body(), 26.),
+        _ => (font(18.), color::body(), 26.),
     }
 }
 
@@ -148,7 +149,7 @@ impl Inline {
             line_height: Some(h),
             italics: kind == Kind::Quote,
             strikethrough: if kind == Kind::Task(true) {
-                Stroke::new(1.0_f32, DIM)
+                Stroke::new(1.0_f32, color::dim())
             } else {
                 Stroke::NONE
             },
@@ -174,7 +175,7 @@ impl Inline {
             raw,
             TextFormat {
                 font_id: if header { bold(16.) } else { font(16.) },
-                color: if header { TEXT } else { BODY },
+                color: if header { color::text() } else { color::body() },
                 line_height: Some(22.),
                 ..Default::default()
             },
@@ -182,90 +183,51 @@ impl Inline {
         out
     }
     fn parse(&mut self, raw: &str, base: TextFormat) {
-        let out = self;
         let mut start = 0;
-        let mut skip = 0;
-        for (i, c) in raw.char_indices() {
-            if i < skip || !matches!(c, '[' | '*' | '`' | '#' | '~') {
-                continue;
-            }
-            let tail = &raw[i..];
+        for Span {
+            outer,
+            inner,
+            style,
+        } in spans(raw)
+        {
             let mut f = base.clone();
             let mut link = None;
-            let (n, label, used) = if let Some(stripped) = tail.strip_prefix("[[")
-                && let Some((inside, _)) = stripped.split_once("]]")
-            {
-                let label = inside.split_once('|').map_or(inside, |(_, l)| l);
-                link = Some(inside.to_owned());
-                (inside.len() + 2 - label.len(), label, inside.len() + 4)
-            } else if let Some(stripped) = tail.strip_prefix('[')
-                && let Some((label, rest)) = stripped.split_once("](")
-                && let Some((target, _)) = rest.split_once(')')
-            {
-                link = Some(target.to_owned());
-                (1, label, label.len() + 4 + target.len())
-            } else if c == '#' && (i == 0 || raw[..i].ends_with(char::is_whitespace)) {
-                let tag = tail
-                    .split(|ch: char| {
-                        !(ch.is_alphanumeric() || matches!(ch, '-' | '_' | '/' | '#'))
-                    })
-                    .next()
-                    .unwrap();
-                if tag.len() < 2 {
-                    continue;
+            match style {
+                Style::Bold => {
+                    f.font_id = bold(f.font_id.size);
+                    f.color = color::text()
                 }
-                link = Some(tag.to_owned());
-                (0, tag, tag.len())
-            } else {
-                let marker = if tail.starts_with("**") {
-                    "**"
-                } else if tail.starts_with("~~") {
-                    "~~"
-                } else if c == '`' {
-                    "`"
-                } else if c == '*' {
-                    "*"
-                } else {
-                    continue;
-                };
-                let Some((inside, _)) = tail[marker.len()..].split_once(marker) else {
-                    continue;
-                };
-                if inside.is_empty() {
-                    continue;
+                Style::Italic => f.italics = true,
+                Style::Strike => f.strikethrough = Stroke::new(1.0_f32, color::muted()),
+                Style::Code => {
+                    f.font_id = FontId::monospace(15.5);
+                    f.background = color::shade(0x2a3039, 0xeceff3);
+                    f.color = color::shade(0xe1dfed, 0x3f3a5c)
                 }
-                match marker {
-                    "**" => {
-                        f.font_id = bold(f.font_id.size);
-                        f.color = TEXT
-                    }
-                    "*" => f.italics = true,
-                    "~~" => f.strikethrough = Stroke::new(1.0_f32, MUTED),
-                    _ => {
-                        f.font_id = FontId::monospace(15.5);
-                        f.background = rgb(0x2a3039);
-                        f.color = rgb(0xe1dfed)
-                    }
+                Style::Link(target) => {
+                    f.color = color::mint();
+                    f.underline = Stroke::new(1.0_f32, color::shade(0x397963, 0x8cc7b1));
+                    link = Some(target);
                 }
-                (marker.len(), inside, inside.len() + 2 * marker.len())
-            };
-            out.append(&raw[start..i], &base);
-            out.hidden.push((out.len, tail[..n].chars().count()));
-            if let Some(target) = link {
-                f.color = if c == '#' { LILAC } else { MINT };
-                if c != '#' {
-                    f.underline = Stroke::new(1.0_f32, rgb(0x397963));
+                Style::Tag(tag) => {
+                    f.color = color::lilac();
+                    link = Some(tag);
                 }
-                out.links
-                    .push((out.len..out.len + label.chars().count(), target));
             }
-            out.append(label, &f);
-            out.hidden
-                .push((out.len, tail[n + label.len()..used].chars().count()));
-            skip = i + used;
-            start = skip;
+            let label = &raw[inner.clone()];
+            self.append(&raw[start..outer.start], &base);
+            let opening = raw[outer.start..inner.start].chars().count();
+            self.hidden.push((self.len, opening));
+            if let Some(target) = link {
+                self.links
+                    .push((self.len..self.len + label.chars().count(), target));
+            }
+            self.append(label, &f);
+            let closing = raw[inner.end..outer.end].chars().count();
+            self.hidden.push((self.len, closing));
+            start = outer.end;
         }
-        out.append(&raw[start..], &base);
+        self.append(&raw[start..], &base);
     }
 }
 

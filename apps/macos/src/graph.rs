@@ -88,14 +88,14 @@ impl Graph {
     pub fn draw(&mut self, ui: &mut Ui, r: Rect, full: bool) -> Option<String> {
         let response = ui.interact(r, ui.id().with("network"), Sense::click_and_drag());
         let p = ui.painter_at(r);
-        p.rect_filled(r, 10., if full { BG } else { SIDE });
+        p.rect_filled(r, 10., if full { color::bg() } else { color::side() });
         let spacing = if full { 24. } else { 15. };
         for x in 0..(r.width() / spacing) as i32 {
             for y in 0..(r.height() / spacing) as i32 {
                 p.circle_filled(
                     r.min + vec2(8. + x as f32 * spacing, 8. + y as f32 * spacing),
                     0.75,
-                    rgb(0x30363c),
+                    color::shade(0x30363c, 0xd8dde3),
                 );
             }
         }
@@ -126,7 +126,14 @@ impl Graph {
             let lit = hover == Some(i) || hover == Some(j);
             p.line_segment(
                 [pos(i), pos(j)],
-                Stroke::new(1.2_f32, if lit { MINT } else { rgb(0x45535e) }),
+                Stroke::new(
+                    1.2_f32,
+                    if lit {
+                        color::mint()
+                    } else {
+                        color::shade(0x45535e, 0xb3bdc7)
+                    },
+                ),
             );
         }
         for (i, (path, _)) in self.nodes.iter().enumerate().rev() {
@@ -134,7 +141,14 @@ impl Graph {
             if !r.contains(point) {
                 continue;
             }
-            let c = [MINT, BLUE, LILAC, GOLD, rgb(0x79cbcf), rgb(0xf19eb1)][i % 6];
+            let c = [
+                color::mint(),
+                color::blue(),
+                color::lilac(),
+                color::gold(),
+                color::shade(0x79cbcf, 0x1b7f86),
+                color::shade(0xf19eb1, 0xb83e5e),
+            ][i % 6];
             let radius = if full {
                 if i == 0 { 11. } else { 8. }
             } else if i == 0 {
@@ -153,7 +167,7 @@ impl Graph {
                     Align2::CENTER_TOP,
                     title(path),
                     font(15.),
-                    BODY,
+                    color::body(),
                 );
             }
             if hover == Some(i) {

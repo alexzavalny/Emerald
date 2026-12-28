@@ -31,21 +31,32 @@ impl App {
             let remove = click(ui, cross, "Close tab").on_hover_text("Close tab  ⌘ W");
             let hovered = tab.hovered() || remove.hovered();
             if active || hovered {
-                ui.painter()
-                    .rect_filled(r, 7., if active { ACTIVE } else { HOVER });
+                ui.painter().rect_filled(
+                    r,
+                    7.,
+                    if active {
+                        color::active()
+                    } else {
+                        color::hover()
+                    },
+                );
             }
             let color = if active {
-                MINT
+                color::mint()
             } else if hovered {
-                TEXT
+                color::text()
             } else {
-                BODY
+                color::body()
             };
             icon(
                 ui.painter(),
                 r.left_center() + vec2(17., 0.),
                 16.,
-                if active { MINT } else { MUTED },
+                if active {
+                    color::mint()
+                } else {
+                    color::muted()
+                },
                 "file",
             );
             let label = self.idx.link_name(path);
@@ -63,14 +74,18 @@ impl App {
             );
             if remove.hovered() {
                 ui.painter()
-                    .rect_filled(cross, 5., Color32::from_white_alpha(26));
+                    .rect_filled(cross, 5., color::text().gamma_multiply(0.1));
             }
             if active || hovered {
                 icon(
                     ui.painter(),
                     cross.center(),
                     14.,
-                    if remove.hovered() { TEXT } else { MUTED },
+                    if remove.hovered() {
+                        color::text()
+                    } else {
+                        color::muted()
+                    },
                     "close",
                 );
             }
@@ -87,7 +102,7 @@ impl App {
                 pos2(x + 14., rect.center().y),
                 "down",
                 "All open tabs",
-                BODY,
+                color::body(),
             );
             Popup::from_toggle_button_response(&more)
                 .frame(popup())
@@ -108,7 +123,7 @@ impl App {
             pos2(x + 15., rect.center().y),
             "plus",
             "Open or create a note in a tab  ⌘ K",
-            MUTED,
+            color::muted(),
         )
         .clicked()
         {

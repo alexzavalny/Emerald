@@ -49,7 +49,7 @@ Tables are saved as Markdown with a header row. You can type a vertical bar dire
 
 ## AI Generate
 
-Open **Settings** with **⌘ ,** or from the **…** menu. Turn **Glass sidebar** off for a solid left panel. Save, replace, or remove your OpenAI API key in macOS Keychain. Emerald reads the key only when you generate text. API usage is billed separately.
+Open **Settings** with **⌘ ,** or from the **…** menu. Set **Appearance** to System, Light or Dark. Turn **Glass sidebar** off for a solid left panel. Save, replace, or remove your OpenAI API key in macOS Keychain. Emerald reads the key only when you generate text. API usage is billed separately.
 
 Type **/ai** and press **Enter** on a new line, or choose **AI Generate** from a block’s six-dot menu. Enter a prompt or choose a suggestion. Generate sends the prompt and the current block’s text to GPT-5.4 mini with `store: false`. Descendants and the rest of the vault stay local. Review the preview, regenerate, or insert Markdown as one undoable edit. Closing a running request discards its result and may still incur charges.
 
@@ -104,9 +104,13 @@ Click the title to rename or move a note. The **…** menu also offers a copy, F
 
 ## iPhone and iPad
 
-The iOS app is a small companion: browse folders, search, create notes, read them formatted and edit them as plain Markdown. Tap a checkbox to tick it, a link to open that note, or **Edit** to change the text. It uses the same Rust core as the Mac app for files and search. Block editing, tables, queries, the graph, renaming and deleting are on the Mac only.
+Browse **Files**, **Recent** or **Favorites** and search the whole vault from any folder. Swipe right to favorite a note, or long-press a file or folder to rename, move or trash it. Use a vault-relative path to move an item. The calendar opens today's note in `Journal`. Favorites and recent notes are local to each device and vault. Open **Queries** to browse saved Mac queries. Tapping a column temporarily changes the sort order.
 
-Notes live in the app's own folder, visible in Files under **On My iPhone → Emerald**. To use an existing vault, such as one in iCloud Drive, open the menu and pick **Choose vault folder…**. Edits are saved after a one-second pause and when you leave the note or the app. If the note was changed elsewhere in the meantime, your version is saved next to it as `Name (conflict).md`.
+Tap to write. Swipe the keyboard toolbar sideways for links, photos, tables, indentation, block movement, focus and undo. Type `/h1`, `/h2`, `/h3`, `/task`, `/bullet`, `/number`, `/quote`, `/divider`, `/code` or `/table` on its own line and press Return. Tap a table to edit its grid or a photo to preview it. **Focus block** isolates a heading and its section or an item and its indented children. **Full note** returns to the entire document. Changing focus resets undo history.
+
+Use the overlapping squares to switch notes. The note menu offers the outline, backlinks, simple YAML properties, Markdown source and sharing. Creating queries, the global graph, folding, persistent tabs and AI generation remain Mac features.
+
+Notes live in the app's own folder, visible in Files under **On My iPhone → Emerald**. To use an existing vault, such as one in iCloud Drive, open the menu and pick **Choose vault folder…**. Edits are saved after a short pause and when you leave the note or the app. If the note was changed elsewhere in the meantime, your version is saved next to it as `Name (conflict).md`.
 
 ## Project layout
 

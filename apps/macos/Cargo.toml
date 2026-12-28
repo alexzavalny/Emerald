@@ -22,7 +22,7 @@ features = ["blocking", "json", "native-tls"]
 [target.'cfg(target_os = "macos")'.dependencies]
 security-framework = "3"
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSAccessibility", "NSAppearance", "NSGraphics", "NSResponder", "NSView", "NSVisualEffectView", "NSWorkspace"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSAccessibility", "NSAppearance", "NSApplication", "NSGraphics", "NSResponder", "NSView", "NSVisualEffectView", "NSWorkspace"] }
 raw-window-handle = "0.6"
 
 [dev-dependencies]

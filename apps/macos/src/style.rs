@@ -1,24 +1,72 @@
 use eframe::egui::*;
 use std::sync::Arc;
 
-pub const fn rgb(h: u32) -> Color32 {
-    Color32::from_rgb((h >> 16) as u8, (h >> 8) as u8, h as u8)
+/// Colors of the theme in use. Each names its dark and light value.
+pub mod color {
+    use eframe::egui::{Color32, Theme};
+    use std::cell::Cell;
+
+    thread_local!(static THEME: Cell<Theme> = const { Cell::new(Theme::Dark) });
+
+    pub fn set(theme: Theme) {
+        THEME.set(theme);
+    }
+    pub fn shade(dark: u32, light: u32) -> Color32 {
+        let h = match THEME.get() {
+            Theme::Dark => dark,
+            Theme::Light => light,
+        };
+        Color32::from_rgb((h >> 16) as u8, (h >> 8) as u8, h as u8)
+    }
+    pub fn bg() -> Color32 {
+        shade(0x171a1f, 0xffffff)
+    }
+    pub fn side() -> Color32 {
+        shade(0x12151a, 0xf3f5f7)
+    }
+    pub fn line() -> Color32 {
+        shade(0x2a2e34, 0xdfe3e8)
+    }
+    pub fn surface() -> Color32 {
+        shade(0x22262d, 0xf8f9fb)
+    }
+    pub fn hover() -> Color32 {
+        shade(0x272c33, 0xe9edf1)
+    }
+    pub fn active() -> Color32 {
+        shade(0x19342f, 0xe0f4ec)
+    }
+    pub fn mint() -> Color32 {
+        shade(0x64deb1, 0x0b7b57)
+    }
+    pub fn text() -> Color32 {
+        shade(0xf0f2f5, 0x16191d)
+    }
+    pub fn body() -> Color32 {
+        shade(0xcdd2da, 0x353b43)
+    }
+    pub fn muted() -> Color32 {
+        shade(0x949eac, 0x5b6673)
+    }
+    pub fn dim() -> Color32 {
+        shade(0x717c8a, 0x6b7582)
+    }
+    pub fn gold() -> Color32 {
+        shade(0xeac079, 0x8a5a00)
+    }
+    pub fn lilac() -> Color32 {
+        shade(0xb4a1ef, 0x6a4fc7)
+    }
+    pub fn blue() -> Color32 {
+        shade(0x86b9ec, 0x2b6cb0)
+    }
+    pub fn red() -> Color32 {
+        shade(0xff928c, 0xb8322a)
+    }
+    pub fn border() -> Color32 {
+        shade(0x363e45, 0xcfd5dc)
+    }
 }
-pub const BG: Color32 = rgb(0x171a1f);
-pub const SIDE: Color32 = rgb(0x12151a);
-pub const LINE: Color32 = rgb(0x2a2e34);
-pub const SURFACE: Color32 = rgb(0x22262d);
-pub const HOVER: Color32 = rgb(0x272c33);
-pub const ACTIVE: Color32 = rgb(0x19342f);
-pub const MINT: Color32 = rgb(0x64deb1);
-pub const TEXT: Color32 = rgb(0xf0f2f5);
-pub const BODY: Color32 = rgb(0xcdd2da);
-pub const MUTED: Color32 = rgb(0x949eac);
-pub const DIM: Color32 = rgb(0x717c8a);
-pub const GOLD: Color32 = rgb(0xeac079);
-pub const LILAC: Color32 = rgb(0xb4a1ef);
-pub const BLUE: Color32 = rgb(0x86b9ec);
-pub const RED: Color32 = rgb(0xff928c);
 pub fn font(s: f32) -> FontId {
     FontId::proportional(s)
 }
@@ -27,7 +75,6 @@ pub fn bold(s: f32) -> FontId {
 }
 
 pub fn setup(ctx: &Context) {
-    ctx.set_theme(Theme::Dark);
     let mut fonts = FontDefinitions::default();
     let mut prop = fonts.families[&FontFamily::Proportional].clone();
     for (name, face, fallback) in [
@@ -54,27 +101,30 @@ pub fn setup(ctx: &Context) {
     }
     fonts.families.insert(FontFamily::Proportional, prop);
     ctx.set_fonts(fonts);
-    ctx.style_mut(|s| {
-        s.spacing.item_spacing = vec2(0., 0.);
-        s.spacing.button_padding = vec2(10., 6.);
-        s.spacing.scroll = style::ScrollStyle::thin();
-        s.visuals.panel_fill = BG;
-        s.visuals.window_fill = SURFACE;
-        s.visuals.extreme_bg_color = SIDE;
-        s.visuals.widgets.noninteractive.fg_stroke.color = BODY;
-        s.visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, LINE);
-        s.visuals.widgets.inactive.fg_stroke.color = BODY;
-        s.visuals.widgets.inactive.weak_bg_fill = LINE;
-        s.visuals.widgets.hovered.weak_bg_fill = HOVER;
-        s.visuals.window_stroke = Stroke::new(1.0_f32, rgb(0x383e47));
-        s.visuals.selection.bg_fill = rgb(0x2c6054);
-        s.visuals.selection.stroke = Stroke::new(1.70_f32, MINT);
-        s.visuals.text_cursor.stroke = Stroke::new(1.50_f32, MINT);
-        s.visuals.text_cursor.preview = false;
-        s.text_styles.insert(TextStyle::Body, font(16.));
-        s.text_styles.insert(TextStyle::Button, font(16.));
-        s.animation_time = 0.1;
-    });
+    for theme in [Theme::Dark, Theme::Light] {
+        color::set(theme);
+        ctx.style_mut_of(theme, |s| {
+            s.spacing.item_spacing = vec2(0., 0.);
+            s.spacing.button_padding = vec2(10., 6.);
+            s.spacing.scroll = style::ScrollStyle::thin();
+            s.visuals.panel_fill = color::bg();
+            s.visuals.window_fill = color::surface();
+            s.visuals.extreme_bg_color = color::side();
+            s.visuals.widgets.noninteractive.fg_stroke.color = color::body();
+            s.visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, color::line());
+            s.visuals.widgets.inactive.fg_stroke.color = color::body();
+            s.visuals.widgets.inactive.weak_bg_fill = color::line();
+            s.visuals.widgets.hovered.weak_bg_fill = color::hover();
+            s.visuals.window_stroke = Stroke::new(1.0_f32, color::shade(0x383e47, 0xcfd5dc));
+            s.visuals.selection.bg_fill = color::shade(0x2c6054, 0xb5e3d0);
+            s.visuals.selection.stroke = Stroke::new(1.70_f32, color::mint());
+            s.visuals.text_cursor.stroke = Stroke::new(1.50_f32, color::mint());
+            s.visuals.text_cursor.preview = false;
+            s.text_styles.insert(TextStyle::Body, font(16.));
+            s.text_styles.insert(TextStyle::Button, font(16.));
+            s.animation_time = 0.1;
+        });
+    }
 }
 
 pub fn text(p: &Painter, pos: Pos2, s: &str, f: FontId, c: Color32) -> Rect {
@@ -92,7 +142,7 @@ pub fn rule(ui: &mut Ui, pad: f32) {
         ui.painter(),
         r.left_center() + vec2(pad, 0.),
         r.right_center() - vec2(pad, 0.),
-        LINE,
+        color::line(),
     );
 }
 pub fn click(ui: &mut Ui, r: Rect, name: &str) -> Response {
@@ -313,13 +363,17 @@ pub fn tool(ui: &mut Ui, pos: Pos2, name: &str, hint: &str, c: Color32) -> Respo
     let r = Rect::from_center_size(pos, vec2(29., 29.));
     let res = click(ui, r, hint);
     if res.hovered() {
-        ui.painter().rect_filled(r, 6., HOVER);
+        ui.painter().rect_filled(r, 6., color::hover());
     }
     icon(
         ui.painter(),
         pos,
         18.,
-        if res.hovered() && c == MUTED { TEXT } else { c },
+        if res.hovered() && c == color::muted() {
+            color::text()
+        } else {
+            c
+        },
         name,
     );
     res.on_hover_text(hint)
@@ -329,20 +383,24 @@ pub fn row(ui: &mut Ui, name: &str, label: &str, key: &str, selected: bool) -> R
     let r = slot(ui, 34.);
     let res = click(ui, r, label);
     let c = if selected {
-        MINT
+        color::mint()
     } else if name == "trash" {
-        RED
+        color::red()
     } else if res.hovered() {
-        TEXT
+        color::text()
     } else {
-        BODY
+        color::body()
     };
     let p = ui.painter();
     if selected || res.hovered() {
         p.rect_filled(
             r.shrink2(vec2(0., 1.)),
             6.,
-            if selected { ACTIVE } else { HOVER },
+            if selected {
+                color::active()
+            } else {
+                color::hover()
+            },
         );
     }
     let pos = r.left_center();
@@ -352,7 +410,7 @@ pub fn row(ui: &mut Ui, name: &str, label: &str, key: &str, selected: bool) -> R
         Align2::RIGHT_CENTER,
         key,
         font(14.),
-        MUTED,
+        color::muted(),
     );
     text(
         &p.with_clip_rect(r.with_max_x(key_rect.left() - 4.)),
@@ -366,22 +424,22 @@ pub fn row(ui: &mut Ui, name: &str, label: &str, key: &str, selected: bool) -> R
 
 pub fn popup() -> Frame {
     Frame::new()
-        .fill(SURFACE)
-        .stroke(Stroke::new(1.0_f32, rgb(0x3a4048)))
+        .fill(color::surface())
+        .stroke(Stroke::new(1.0_f32, color::shade(0x3a4048, 0xcfd5dc)))
         .corner_radius(10)
         .inner_margin(6)
         .shadow(Shadow {
             offset: [0, 6],
             blur: 22,
             spread: 1,
-            color: Color32::from_black_alpha(85),
+            color: color::shade(0x000000, 0x4a5563).gamma_multiply(1. / 3.),
         })
 }
 
 pub fn input(ui: &mut Ui, edit: TextEdit) -> Response {
     Frame::new()
-        .fill(BG)
-        .stroke(Stroke::new(1.0_f32, rgb(0x414852)))
+        .fill(color::bg())
+        .stroke(Stroke::new(1.0_f32, color::shade(0x414852, 0xc3cad2)))
         .corner_radius(10)
         .inner_margin(Margin::symmetric(13, 12))
         .show(ui, |ui| {
@@ -397,8 +455,8 @@ pub fn input(ui: &mut Ui, edit: TextEdit) -> Response {
 
 pub fn primary(ui: &mut Ui, label: &str) -> Response {
     ui.add(
-        Button::new(RichText::new(label).font(bold(14.)).color(BG))
-            .fill(MINT)
+        Button::new(RichText::new(label).font(bold(14.)).color(color::bg()))
+            .fill(color::mint())
             .corner_radius(8)
             .min_size(vec2(104., 32.)),
     )

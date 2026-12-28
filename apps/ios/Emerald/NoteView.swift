@@ -1,46 +1,113 @@
 import SwiftUI
+import PhotosUI
+
+private enum Panel: String, Identifiable {
+    case inspector = "Outline & backlinks"
+    case properties = "Properties"
+    case table = "Edit table"
+    case image = "Photo"
+    case switcher = "Switch note"
+    case link = "Link note"
+    var id: String { rawValue }
+}
+
+private struct FocusSection {
+    let before: String
+    let after: String
+
+    func body(_ text: String) -> String {
+        let start = before.utf16.count
+        let length = text.utf16.count - start - after.utf16.count
+        guard length >= 0 else { return text }
+        return (text as NSString).substring(with: NSRange(location: start, length: length))
+    }
+}
 
 struct NoteView: View {
     @Environment(Library.self) private var library
     @Environment(\.scenePhase) private var phase
+    @Environment(\.openURL) private var openURL
     let path: String
     @Binding var route: [Route]
     @State private var draft: Draft?
     @State private var editing = false
 
+    @State private var tools = EditorTools()
+    @State private var source = false
+    @State private var panel: Panel?
+    @State private var attachment: PlacedBlock?
+    @State private var selectedRange = NSRange()
+    @State private var panelText = ""
+    @State private var photo: PhotosPickerItem?
+    @State private var choosingPhoto = false
+    @State private var section: FocusSection?
+
+    private var visibleText: Binding<String> {
+        Binding(get: {
+            let text = draft?.text ?? ""
+            return section?.body(text) ?? text
+        }, set: { value in
+            draft?.text = (section?.before ?? "") + value + (section?.after ?? "")
+        })
+    }
+
     var body: some View {
-        Group {
-            if let draft, !editing {
-                MarkdownView(path: draft.path, text: draft.text) { line in
-                    self.draft?.text = toggleTask(text: draft.text, line: line)
+        VStack(spacing: 0) {
+            if let draft {
+                if section != nil {
+                    Button("Full note", systemImage: "chevron.left") { leaveSection() }
+                        .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal)
                 }
-                .environment(\.openURL, OpenURLAction(handler: follow))
-            } else if draft != nil {
-                MarkdownEditor(text: Binding(
-                    get: { draft?.text ?? "" },
-                    set: { draft?.text = $0 }
-                ))
-                .ignoresSafeArea(.container, edges: .bottom)
-            } else {
-                Color.clear
-            }
+                MarkdownEditor(
+                    text: visibleText, focused: $editing, tools: tools, source: source,
+                    inspect: inspect, follow: follow,
+                    imageFile: { library.vault?.imageFile(note: draft.path, target: $0) }
+                )
+                .frame(maxWidth: 820)
+                if editing && !source {
+                    WritingBar(tools: tools, photo: { choosingPhoto = true },
+                               link: { show(.link) }, zoom: focusBlock)
+                }
+            } else { ProgressView() }
         }
         .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            if draft != nil {
-                Button(editing ? "Done" : "Edit") { editing.toggle() }
+        .toolbar { controls }
+        .sheet(item: $panel) { item in
+            NavigationStack {
+                panelContent(item)
+                    .navigationTitle(item.rawValue)
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) { Button("Close") { panel = nil } }
+                    }
+            }.presentationDetents([.medium, .large])
+        }
+        .photosPicker(isPresented: $choosingPhoto, selection: $photo, matching: .images)
+        .task(id: photo) {
+            guard let photo, let draft, let vault = library.vault else { return }
+            defer { self.photo = nil }
+            do {
+                guard let data = try await photo.loadTransferable(type: Data.self),
+                      let png = UIImage(data: data)?.pngData() else {
+                    library.message = "Cannot read this photo."
+                    return
+                }
+                try Task.checkCancellation()
+                let markdown = try vault.attach(path: draft.path, png: png)
+                tools.editor?.insertBelow(markdown)
+            } catch {
+                if !Task.isCancelled { library.message = reason(error) }
             }
         }
         .task {
-            guard draft == nil else { return }
-            draft = await library.load(path)
-            // There is nothing to read in an empty note.
-            editing = draft?.text.isEmpty ?? false
+            if draft == nil { draft = await library.load(path) }
+            if let draft { library.visit(draft.path) }
         }
-        // Restarts on every edit, so it saves once typing pauses.
+        // Restarts on every edit, so it saves once typing pauses. The pause is as short as on
+        // the Mac because `onDisappear` only runs after the closing animation.
         .task(id: draft?.text) {
-            try? await Task.sleep(for: .seconds(1))
+            try? await Task.sleep(for: .milliseconds(330))
             if !Task.isCancelled { save() }
         }
         .onDisappear(perform: save)
@@ -51,15 +118,139 @@ struct NoteView: View {
         .onChange(of: library.revision) { Task { await reload() } }
     }
 
+    @ToolbarContentBuilder private var controls: some ToolbarContent {
+        if let draft {
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                if editing {
+                    Button("Done") { editing = false }
+                } else {
+                    Button("Switch note", systemImage: "square.on.square") { show(.switcher) }
+                        .keyboardShortcut("k")
+                }
+                Menu("Note options", systemImage: "ellipsis.circle") {
+                    let starred = library.favorites.contains(draft.path)
+                    Button(starred ? "Unfavorite" : "Favorite", systemImage: starred ? "star.fill" : "star") {
+                        library.favorite(draft.path)
+                    }.keyboardShortcut("d")
+                    if !source {
+                        Button("Outline & backlinks", systemImage: "list.bullet.indent") { show(.inspector) }
+                    }
+                    if section == nil {
+                        Button("Properties", systemImage: "slider.horizontal.3") { show(.properties) }
+                    }
+                    Button(source ? "Formatted text" : "Markdown source", systemImage: "chevron.left.forwardslash.chevron.right") {
+                        leaveSection()
+                        source.toggle()
+                    }.keyboardShortcut("/")
+                    ShareLink(item: draft.text)
+                }
+            }
+        }
+    }
+
+    private func show(_ item: Panel) {
+        selectedRange = tools.editor?.view.selectedRange ?? NSRange()
+        panelText = visibleText.wrappedValue
+        editing = false
+        panel = item
+    }
+
+    private func inspect(_ block: PlacedBlock) {
+        attachment = block
+        if case .table = block.block.kind { show(.table) } else { show(.image) }
+    }
+
+    @ViewBuilder private func panelContent(_ item: Panel) -> some View {
+        if let draft, let editor = tools.editor {
+            switch item {
+            case .switcher, .link:
+                NotePicker { target in
+                    panel = nil
+                    if item == .link {
+                        guard panelText == editor.view.text, NSMaxRange(selectedRange) <= editor.view.textStorage.length else {
+                            library.message = "This note changed. Select the link location again."
+                            return
+                        }
+                        editor.replace(selectedRange, with: "[[\(target.deletingSuffixMD)]]")
+                    } else { open(target) }
+                }
+            case .inspector:
+                NoteInspector(path: draft.path, blocks: editor.blocks,
+                              backlinks: library.vault?.backlinks(path: draft.path) ?? [],
+                              jump: { offset in panel = nil; editor.jump(offset) }, open: open)
+            case .properties:
+                PropertyPanel(text: panelText) { result in
+                    panel = nil
+                    guard panelText == self.draft?.text else {
+                        library.message = "This note changed. Reopen properties before editing."
+                        return
+                    }
+                    self.draft?.text = result
+                }
+            case .image:
+                if let picture = attachment?.picture {
+                    Image(uiImage: picture).resizable().scaledToFit()
+                }
+            case .table:
+                if let attachment, case .table(let rows) = attachment.block.kind {
+                    TablePanel(rows: rows.map { $0.map(\.text) }) { values in
+                        panel = nil
+                        guard rows.map({ $0.map(\.text) }) != values else { return }
+                        guard editor.blocks.contains(where: { $0.start == attachment.start && $0.text == attachment.text }),
+                              let result = editTable(original: attachment.text, rows: values) else {
+                            library.message = "Table changed. Reopen it before editing."
+                            return
+                        }
+                        editor.replace(attachment.range, with: result)
+                    }
+                }
+            }
+        }
+    }
+
+    private func open(_ target: String) {
+        panel = nil
+        save()
+        route.append(.note(target))
+    }
+
+    private func focusBlock() {
+        guard let editor = tools.editor,
+              let index = editor.blocks.lastIndex(where: { $0.start <= editor.view.selectedRange.location }) else { return }
+        let root = editor.blocks[index]
+        guard root.block.kind != .properties else { return }
+        var end = NSMaxRange(root.range)
+        for child in editor.blocks.dropFirst(index + 1) {
+            if case .heading(let level) = root.block.kind {
+                if case .heading(let other) = child.block.kind, other <= level { break }
+            } else if child.block.indent <= root.block.indent { break }
+            end = NSMaxRange(child.range)
+        }
+        let text = editor.view.text as NSString
+        section = FocusSection(before: (section?.before ?? "") + text.substring(to: root.start),
+                               after: text.substring(from: end) + (section?.after ?? ""))
+        editor.view.undoManager?.removeAllActions()
+        editor.jump(0)
+    }
+
+    private func leaveSection() {
+        guard let section else { return }
+        self.section = nil
+        tools.editor?.view.undoManager?.removeAllActions()
+        DispatchQueue.main.async { tools.editor?.jump(section.before.utf16.count) }
+    }
+
     private var title: String {
         let file = (draft?.path ?? path).components(separatedBy: "/").last ?? path
         return file.hasSuffix(".md") ? String(file.dropLast(3)) : file
     }
 
     /// Opens links to notes here and leaves web addresses to the system.
-    private func follow(_ url: URL) -> OpenURLAction.Result {
-        guard url.scheme == nil || url.scheme == "emerald" else { return .systemAction }
-        let link = url.absoluteString.replacing(/^emerald:/, with: "")
+    private func follow(_ link: String) {
+        if let url = URL(string: link), ["http", "https", "mailto"].contains(url.scheme?.lowercased()) {
+            openURL(url)
+            return
+        }
         let name = link.removingPercentEncoding ?? link
         if let note = library.vault?.resolve(from: draft?.path ?? path, link: name) {
             // The link may lead back to this note, which is read from disk.
@@ -68,7 +259,6 @@ struct NoteView: View {
         } else {
             library.message = "There is no note named “\(name)”."
         }
-        return .handled
     }
 
     private func save() {
@@ -77,45 +267,14 @@ struct NoteView: View {
 
     /// Picks up changes made elsewhere, unless there are edits here.
     private func reload() async {
-        guard let before = draft, before.text == before.original,
+        guard let before = draft, !before.isEdited,
               let fresh = await library.load(before.path),
               draft?.text == before.text
         else { return }
-        draft = fresh
-    }
-}
-
-/// SwiftUI's editor cannot turn off smart punctuation, which would rewrite `---` and quotes.
-struct MarkdownEditor: UIViewRepresentable {
-    @Binding var text: String
-
-    func makeUIView(context: Context) -> UITextView {
-        let view = UITextView()
-        view.delegate = context.coordinator
-        view.font = .preferredFont(forTextStyle: .body)
-        view.adjustsFontForContentSizeCategory = true
-        view.smartDashesType = .no
-        view.smartQuotesType = .no
-        view.smartInsertDeleteType = .no
-        view.keyboardDismissMode = .interactive
-        view.alwaysBounceVertical = true
-        view.textContainerInset = UIEdgeInsets(top: 12, left: 12, bottom: 24, right: 12)
-        view.accessibilityLabel = "Note text"
-        view.text = text
-        if text.isEmpty { DispatchQueue.main.async { view.becomeFirstResponder() } }
-        return view
-    }
-
-    func updateUIView(_ view: UITextView, context: Context) {
-        context.coordinator.text = $text
-        if view.text != text { view.text = text }
-    }
-
-    func makeCoordinator() -> Coordinator { Coordinator(text: $text) }
-
-    final class Coordinator: NSObject, UITextViewDelegate {
-        var text: Binding<String>
-        init(text: Binding<String>) { self.text = text }
-        func textViewDidChange(_ view: UITextView) { text.wrappedValue = view.text }
+        if before.original != fresh.original {
+            section = nil
+            tools.editor?.view.undoManager?.removeAllActions()
+            draft = fresh
+        }
     }
 }

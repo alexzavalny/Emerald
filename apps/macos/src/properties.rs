@@ -4,7 +4,7 @@ pub use emerald_core::properties::*;
 
 pub fn show(props: &mut Properties, ui: &mut Ui, crlf: bool, draft: &mut Option<Draft>) -> bool {
     if props.locked {
-        ui.colored_label(MUTED, "Complex properties · edit in source view");
+        ui.colored_label(color::muted(), "Complex properties · edit in source view");
         return false;
     }
     if props.fields.is_empty() && draft.is_none() {
@@ -16,7 +16,7 @@ pub fn show(props: &mut Properties, ui: &mut Ui, crlf: bool, draft: &mut Option<
         let r = slot(ui, 34.);
         let hover = ui.rect_contains_pointer(r);
         if hover {
-            ui.painter().rect_filled(r, 6., SURFACE);
+            ui.painter().rect_filled(r, 6., color::surface());
         }
         let split = r.left() + label_width;
         text(
@@ -24,7 +24,7 @@ pub fn show(props: &mut Properties, ui: &mut Ui, crlf: bool, draft: &mut Option<
             r.left_center() + vec2(10., 0.),
             key,
             font(14.),
-            MUTED,
+            color::muted(),
         );
         let mut val = value.clone();
         if input(
@@ -44,7 +44,7 @@ pub fn show(props: &mut Properties, ui: &mut Ui, crlf: bool, draft: &mut Option<
                 r.right_center() - vec2(16., 0.),
                 "close",
                 "Remove property",
-                MUTED,
+                color::muted(),
             )
             .clicked()
         {
@@ -74,14 +74,21 @@ pub fn show(props: &mut Properties, ui: &mut Ui, crlf: bool, draft: &mut Option<
         ui.painter().rect_stroke(
             r,
             9.,
-            (1., if focused { rgb(0x407466) } else { LINE }),
+            (
+                1.,
+                if focused {
+                    color::shade(0x407466, 0x5fb394)
+                } else {
+                    color::line()
+                },
+            ),
             StrokeKind::Inside,
         );
         line(
             ui.painter(),
             pos2(split, r.top() + 10.),
             pos2(split, r.bottom() - 10.),
-            LINE,
+            color::line(),
         );
         let key = d.name.trim();
         let issue = validation(key, |k| props.fields.contains_key(k));
@@ -98,12 +105,12 @@ pub fn show(props: &mut Properties, ui: &mut Ui, crlf: bool, draft: &mut Option<
             r.right_center() - vec2(18., 0.),
             "close",
             "Cancel  Esc",
-            MUTED,
+            color::muted(),
         )
         .clicked();
         if let Some(msg) = issue {
             ui.add_space(5.);
-            ui.label(RichText::new(msg).color(GOLD).size(13.));
+            ui.label(RichText::new(msg).color(color::gold()).size(13.));
         }
         if cancel || ui.input(|i| i.key_pressed(Key::Escape)) {
             *draft = None;
@@ -142,8 +149,8 @@ fn input(ui: &mut Ui, r: Rect, id: Id, val: &mut String, hint: &str) -> Response
             .vertical_align(Align::Center)
             .margin(Margin::symmetric(10, 4))
             .font(font(15.))
-            .text_color(TEXT)
-            .hint_text(RichText::new(hint).color(MUTED))
+            .text_color(color::text())
+            .hint_text(RichText::new(hint).color(color::muted()))
             .desired_width(f32::INFINITY),
     )
 }
@@ -164,11 +171,15 @@ fn add_button(ui: &mut Ui, r: Rect, enabled: bool) -> bool {
             ui.place(
                 r,
                 Button::new(RichText::new("Add").font(bold(14.)).color(if enabled {
-                    SIDE
+                    color::side()
                 } else {
-                    BODY
+                    color::body()
                 }))
-                .fill(if enabled { MINT } else { LINE })
+                .fill(if enabled {
+                    color::mint()
+                } else {
+                    color::line()
+                })
                 .stroke(Stroke::NONE)
                 .corner_radius(6.),
             )
@@ -182,14 +193,14 @@ pub fn add_field(ui: &mut Ui, existing: impl Fn(&str) -> bool) -> Option<String>
     let mut name = ui.data_mut(|d| d.get_temp::<String>(id).unwrap_or_default());
     let r = slot(ui, 36.);
     let field = r.with_max_x(r.right() - 68.);
-    ui.painter().rect_filled(field, 6., BG);
+    ui.painter().rect_filled(field, 6., color::bg());
     let response = input(ui, field, id, &mut name, "New property");
     let key = name.trim();
     let issue = validation(key, existing);
     let enabled = !key.is_empty() && issue.is_none();
     let add = add_button(ui, r.with_min_x(r.right() - 60.), enabled);
     if let Some(msg) = issue {
-        ui.label(RichText::new(msg).color(GOLD).size(13.));
+        ui.label(RichText::new(msg).color(color::gold()).size(13.));
     }
     if enabled && (add || (response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)))) {
         ui.data_mut(|d| d.remove::<String>(id));

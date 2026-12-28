@@ -29,28 +29,81 @@ final class EmeraldUITests: XCTestCase {
         let hit = app.staticTexts[name]
         XCTAssertTrue(hit.waitForExistence(timeout: 5))
         hit.tap()
-        // Notes with text open formatted.
-        let edit = app.buttons["Edit"]
-        XCTAssertTrue(edit.waitForExistence(timeout: 5))
-        edit.tap()
         XCTAssertTrue(editor.waitForExistence(timeout: 5))
         XCTAssertEqual(editor.value as? String, "--- \"\(word)\"")
+    }
 
-        editor.tap()
-        editor.typeText("\n## Trail\n- [ ] Pack\nSee [[\(name)]]")
+    func testFolderAndWritingTools() {
+        let app = XCUIApplication()
+        app.launch()
+        let stamp = Int(Date().timeIntervalSince1970)
+        let folder = "Folder \(stamp)"
+        let name = "Trip \(stamp)"
+        app.buttons["New folder"].tap()
+        app.alerts.textFields.firstMatch.typeText(folder)
+        app.alerts.buttons["Create"].tap()
+        let entry = app.staticTexts[folder]
+        XCTAssertTrue(entry.waitForExistence(timeout: 5))
+        entry.tap()
+        app.buttons["New note"].tap()
+        app.alerts.textFields.firstMatch.typeText(name)
+        app.alerts.buttons["Create"].tap()
+        let editor = app.textViews["Note text"]
+        XCTAssertTrue(editor.waitForExistence(timeout: 5))
+        editor.typeText("/h2\nPacking\n")
+        app.buttons["Task"].tap()
+        editor.typeText("Passport")
+        XCTAssertEqual(editor.value as? String, "## Packing\n- [ ] Passport")
         app.buttons["Done"].tap()
-        XCTAssertTrue(app.staticTexts["Trail"].waitForExistence(timeout: 5))
-        let task = app.buttons["Pack"]
-        XCTAssertEqual(task.value as? String, "Not done")
-        task.tap()
-        XCTAssertEqual(task.value as? String, "Done")
-        app.links[name].tap()
-        XCTAssertTrue(task.waitForExistence(timeout: 5))
-        XCTAssertEqual(task.value as? String, "Done")
-        // Going back shows what was changed in the copy of the note on top.
-        task.tap()
+        app.buttons["Note options"].tap()
+        app.buttons["Favorite"].tap()
         app.navigationBars.buttons.firstMatch.tap()
-        let undone = NSPredicate(format: "value == %@", "Not done")
-        wait(for: [expectation(for: undone, evaluatedWith: task)], timeout: 5)
+        app.navigationBars.buttons.firstMatch.tap()
+        app.segmentedControls.buttons["Favorites"].tap()
+        XCTAssertTrue(app.staticTexts[name].waitForExistence(timeout: 5))
+    }
+
+    func testFormattedEditing() {
+        let app = XCUIApplication()
+        app.launch()
+        let name = "Test \(Int(Date().timeIntervalSince1970))"
+        app.buttons["New note"].tap()
+        app.alerts.textFields.firstMatch.typeText(name)
+        app.alerts.buttons["Create"].tap()
+        let editor = app.textViews["Note text"]
+        XCTAssertTrue(editor.waitForExistence(timeout: 5))
+
+        // Return continues the list, and ends it on an empty item. The cursor is ready to type.
+        editor.typeText("- [ ] Pack\nFood\n\nSee [[\(name)]] **now**")
+        let text = "- [ ] Pack\n- [ ] Food\nSee [[\(name)]] **now**"
+        XCTAssertEqual(editor.value as? String, text)
+        app.buttons["Done"].tap()
+        XCTAssertFalse(app.keyboards.firstMatch.exists)
+
+        // Tapping the drawn checkbox changes the Markdown without opening the keyboard.
+        let checked = text.replacingOccurrences(of: "- [ ] Pack", with: "- [x] Pack")
+        let origin = editor.coordinate(withNormalizedOffset: .zero)
+        let top = app.navigationBars.firstMatch.frame.maxY - editor.frame.minY
+        let checkbox = origin.withOffset(CGVector(dx: 27, dy: max(top, 0) + 24))
+        checkbox.tap()
+        XCTAssertEqual(editor.value as? String, checked)
+        XCTAssertFalse(app.keyboards.firstMatch.exists)
+
+        // The link leads to the same note, which must already be saved.
+        origin.withOffset(CGVector(dx: 100, dy: max(top, 0) + 78)).tap()
+        XCTAssertFalse(app.keyboards.firstMatch.waitForExistence(timeout: 1))
+        XCTAssertEqual(editor.value as? String, checked)
+        // Going back shows what was changed in the copy of the note on top.
+        checkbox.tap()
+        XCTAssertEqual(editor.value as? String, text)
+        app.navigationBars.buttons.firstMatch.tap()
+        let undone = NSPredicate(format: "value == %@", text)
+        wait(for: [expectation(for: undone, evaluatedWith: editor)], timeout: 5)
+        app.navigationBars.buttons.firstMatch.tap()
+        // The alphabetic Files list only materializes visible rows in large vaults.
+        let recent = app.segmentedControls.buttons["Recent"]
+        XCTAssertTrue(recent.waitForExistence(timeout: 5))
+        recent.tap()
+        XCTAssertTrue(app.staticTexts[name].waitForExistence(timeout: 5))
     }
 }

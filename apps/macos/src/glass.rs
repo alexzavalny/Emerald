@@ -1,4 +1,4 @@
-use objc2::MainThreadOnly;
+use objc2::{MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::*;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
@@ -23,12 +23,27 @@ pub fn install(window: &impl HasWindowHandle) {
     );
     blur.setMaterial(NSVisualEffectMaterial::Sidebar);
     blur.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
-    // The app is always dark, whatever the system theme.
-    // SAFETY: AppKit defines this constant.
-    let dark = NSAppearance::appearanceNamed(unsafe { NSAppearanceNameVibrantDark });
-    blur.setAppearance(dark.as_deref());
     // A subview would cover the OpenGL content, so the blur goes behind it as a sibling.
     parent.addSubview_positioned_relativeTo(&blur, NSWindowOrderingMode::Below, Some(view));
+}
+
+/// Sets the look of the blur and native dialogs. None follows the system.
+/// Set on the app, not the window: winit stops reporting system changes for a window with its own look.
+pub fn set_theme(light: Option<bool>) {
+    let Some(main) = MainThreadMarker::new() else {
+        return;
+    };
+    let look = light.and_then(|light| {
+        // SAFETY: AppKit defines these constants.
+        NSAppearance::appearanceNamed(unsafe {
+            if light {
+                NSAppearanceNameAqua
+            } else {
+                NSAppearanceNameDarkAqua
+            }
+        })
+    });
+    NSApplication::sharedApplication(main).setAppearance(look.as_deref());
 }
 
 /// The system's Reduce Motion setting.

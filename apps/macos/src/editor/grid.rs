@@ -2,7 +2,6 @@ use super::*;
 
 const PAD: f32 = 12.;
 const MENU: f32 = 24.;
-const BORDER: Color32 = rgb(0x363e45);
 
 pub(super) fn take_paste(ui: &Ui, in_table: bool) -> Option<String> {
     ui.input_mut(|input| {
@@ -52,7 +51,7 @@ fn options(ui: &mut Ui, table: &Table, r: usize, c: usize) -> Option<Edit> {
         bar.left_center() + vec2(10., 0.),
         "Align",
         font(15.),
-        BODY,
+        color::body(),
     );
     for (n, (name, marker)) in [("Left", "---"), ("Center", ":---:"), ("Right", "---:")]
         .into_iter()
@@ -63,8 +62,15 @@ fn options(ui: &mut Ui, table: &Table, r: usize, c: usize) -> Option<Edit> {
         let res = click(ui, button, name).on_hover_text(format!("Align column · {name}"));
         let selected = alignment(&table.delimiters[c]) == alignment(marker);
         if res.hovered() || selected {
-            ui.painter()
-                .rect_filled(button, 5., if selected { ACTIVE } else { HOVER });
+            ui.painter().rect_filled(
+                button,
+                5.,
+                if selected {
+                    color::active()
+                } else {
+                    color::hover()
+                },
+            );
         }
         for y in [-5., 0., 5.] {
             let start = center + vec2(-8., y);
@@ -72,7 +78,14 @@ fn options(ui: &mut Ui, table: &Table, r: usize, c: usize) -> Option<Edit> {
             let x = start + vec2(n as f32 * short * 0.5, 0.);
             ui.painter().line_segment(
                 [x, x + vec2(16. - short, 0.)],
-                (1.5, if selected { MINT } else { BODY }),
+                (
+                    1.5,
+                    if selected {
+                        color::mint()
+                    } else {
+                        color::body()
+                    },
+                ),
             );
         }
         if res.clicked() {
@@ -273,10 +286,15 @@ impl Editor {
                                 ne: 7,
                                 ..Default::default()
                             },
-                            rgb(0x21312f),
+                            color::shade(0x21312f, 0xe9f5f0),
                         );
                     } else {
-                        line(ui.painter(), rect.left_top(), rect.right_top(), BORDER);
+                        line(
+                            ui.painter(),
+                            rect.left_top(),
+                            rect.right_top(),
+                            color::border(),
+                        );
                     }
                     for (c, (inline, galley)) in cells.into_iter().enumerate() {
                         let pos = r * cols + c;
@@ -310,10 +328,10 @@ impl Editor {
                 }
                 let bounds = Rect::from_min_max(origin, ui.min_rect().max);
                 ui.painter()
-                    .rect_stroke(bounds, 7., (1., BORDER), StrokeKind::Inside);
+                    .rect_stroke(bounds, 7., (1., color::border()), StrokeKind::Inside);
                 if let Some(cell) = frame {
                     ui.painter()
-                        .rect_stroke(cell, 5., (1.5, MINT), StrokeKind::Inside);
+                        .rect_stroke(cell, 5., (1.5, color::mint()), StrokeKind::Inside);
                 }
                 if grid_width > width + 1. {
                     ui.add_space(8.);
@@ -339,9 +357,13 @@ impl Editor {
             let button = Rect::from_min_size(bar.min + vec2(x, 0.), vec2(w, bar.height()));
             let res = click(ui, button, &format!("Add {name}"));
             if res.hovered() {
-                ui.painter().rect_filled(button, 6., ACTIVE);
+                ui.painter().rect_filled(button, 6., color::active());
             }
-            let color = if res.hovered() { MINT } else { MUTED };
+            let color = if res.hovered() {
+                color::mint()
+            } else {
+                color::muted()
+            };
             icon(
                 ui.painter(),
                 button.left_center() + vec2(16., 0.),
@@ -367,20 +389,24 @@ impl Editor {
                     Align2::RIGHT_CENTER,
                     "Tab  next cell     Enter  down",
                     font(13.),
-                    DIM,
+                    color::dim(),
                 );
             }
             let button = bar.with_min_x(bar.right() - 142.);
             let res = click(ui, button, "Exit table");
             if res.hovered() {
-                ui.painter().rect_filled(button, 6., HOVER);
+                ui.painter().rect_filled(button, 6., color::hover());
             }
             ui.painter().text(
                 button.center(),
                 Align2::CENTER_CENTER,
                 "Exit table   ⌘ Enter",
                 font(14.),
-                if res.hovered() { TEXT } else { MUTED },
+                if res.hovered() {
+                    color::text()
+                } else {
+                    color::muted()
+                },
             );
             if res.clicked() {
                 self.leave_grid(i);
@@ -424,11 +450,23 @@ impl Cell<'_> {
 
         let over = ui.rect_contains_pointer(cell);
         if selected || over {
-            ui.painter()
-                .rect_filled(cell.shrink(1.), 4., if selected { ACTIVE } else { HOVER });
+            ui.painter().rect_filled(
+                cell.shrink(1.),
+                4.,
+                if selected {
+                    color::active()
+                } else {
+                    color::hover()
+                },
+            );
         }
         if c != 0 {
-            line(ui.painter(), cell.left_top(), cell.left_bottom(), BORDER);
+            line(
+                ui.painter(),
+                cell.left_top(),
+                cell.left_bottom(),
+                color::border(),
+            );
         }
         let align = alignment(&table.delimiters[c]);
         let inner = cell
@@ -445,7 +483,7 @@ impl Cell<'_> {
             };
             let out = TextEdit::multiline(&mut text)
                 .id(id)
-                .hint_text(RichText::new(hint).font(font(16.)).color(MUTED))
+                .hint_text(RichText::new(hint).font(font(16.)).color(color::muted()))
                 .frame(false)
                 .margin(0)
                 .desired_rows(1)
@@ -454,7 +492,7 @@ impl Cell<'_> {
                 .horizontal_align(align)
                 .vertical_align(Align::Center)
                 .font(if header { bold(16.) } else { font(16.) })
-                .text_color(TEXT)
+                .text_color(color::text())
                 .lock_focus(true)
                 .return_key(None)
                 .show(&mut area);
@@ -510,10 +548,10 @@ impl Cell<'_> {
                     inner.left_center(),
                     &format!("Column {}", c + 1),
                     font(16.),
-                    MUTED,
+                    color::muted(),
                 );
             } else {
-                ui.painter().galley(anchor.min, galley, BODY);
+                ui.painter().galley(anchor.min, galley, color::body());
             }
             res
         };
@@ -541,13 +579,17 @@ impl Cell<'_> {
         let open = Popup::is_id_open(ui.ctx(), Popup::default_response_id(&menu));
         if selected || ui.rect_contains_pointer(cell) || open {
             if menu.hovered() || open {
-                ui.painter().rect_filled(button, 5., LINE);
+                ui.painter().rect_filled(button, 5., color::line());
             }
             icon(
                 ui.painter(),
                 mid,
                 16.,
-                if selected || open { MINT } else { MUTED },
+                if selected || open {
+                    color::mint()
+                } else {
+                    color::muted()
+                },
                 "down",
             );
         }

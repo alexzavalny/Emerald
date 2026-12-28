@@ -11,7 +11,24 @@ func reason(_ error: Error) -> String {
 struct Draft {
     var path: String
     var original: String
+    /// Uses plain line breaks, also when the file has Windows ones.
     var text: String
+
+    init(path: String, original: String) {
+        self.path = path
+        self.original = original
+        text = Self.usesCRLF(original) ? original.replacingOccurrences(of: "\r\n", with: "\n") : original
+    }
+
+    /// The text as it goes into the file.
+    var contents: String {
+        Self.usesCRLF(original) ? text.replacingOccurrences(of: "\n", with: "\r\n") : text
+    }
+    var isEdited: Bool { contents != original }
+
+    private static func usesCRLF(_ text: String) -> Bool {
+        text.contains("\r\n") && !text.replacingOccurrences(of: "\r\n", with: "").contains("\n")
+    }
 }
 
 /// The open vault. Rust owns the files and the index; this keeps the views up to date.
@@ -26,6 +43,67 @@ final class Library {
     /// Edits that could not be saved, kept until their note is opened again.
     private var unsaved: [String: Draft] = [:]
     private var scoped: URL?
+
+    private var preferences = ""
+    private(set) var favorites: [String] = []
+    private(set) var recent: [String] = []
+
+    func visit(_ path: String) {
+        recent = [path] + recent.filter { $0 != path }.prefix(29)
+        UserDefaults.standard.set(recent, forKey: preferences + ".recent")
+    }
+
+    func favorite(_ path: String) {
+        if favorites.contains(path) { favorites.removeAll { $0 == path } }
+        else { favorites.append(path) }
+        UserDefaults.standard.set(favorites, forKey: preferences + ".favorites")
+    }
+
+    func notes(_ paths: [String]) -> [Item] {
+        _ = revision
+        return paths.compactMap { path in
+            guard vault?.summary(path: path) != nil else { return nil }
+            return Item(path: path, name: (path as NSString).lastPathComponent.deletingSuffixMD, isFolder: false)
+        }
+    }
+
+    func today() -> String? {
+        let date = DateFormatter()
+        date.locale = Locale(identifier: "en_US_POSIX")
+        date.dateFormat = "yyyy-MM-dd"
+        let day = date.string(from: Date())
+        let path = "Journal/\(day).md"
+        return vault?.summary(path: path) != nil ? path : create(in: "Journal", name: day)
+    }
+
+    func newFolder(_ path: String) {
+        do {
+            try vault?.createFolder(path: path)
+            revision += 1
+        } catch { message = reason(error) }
+    }
+
+    func move(_ item: Item, to target: String?) {
+        func matches(_ path: String) -> Bool {
+            path == item.path || (item.isFolder && path.hasPrefix(item.path + "/"))
+        }
+        guard !unsaved.keys.contains(where: matches) else {
+            message = "Save your edits before moving this item."
+            return
+        }
+        func updated(_ path: String) -> String? {
+            guard matches(path) else { return path }
+            return target.map { $0 + path.dropFirst(item.path.count) }
+        }
+        do {
+            try vault?.relocate(path: item.path, destination: target, directory: item.isFolder)
+            favorites = favorites.compactMap(updated)
+            recent = recent.compactMap(updated)
+            UserDefaults.standard.set(favorites, forKey: preferences + ".favorites")
+            UserDefaults.standard.set(recent, forKey: preferences + ".recent")
+            revision += 1
+        } catch { message = reason(error) }
+    }
 
     private static let bookmarkKey = "vaultBookmark"
 
@@ -63,6 +141,10 @@ final class Library {
 
     @discardableResult
     private func open(_ url: URL, external: Bool) async -> Bool {
+        guard unsaved.isEmpty else {
+            message = "Save your edits before switching vaults."
+            return false
+        }
         let access = external && url.startAccessingSecurityScopedResource()
         do {
             let path = url.path(percentEncoded: false)
@@ -76,7 +158,9 @@ final class Library {
         scoped = access ? url : nil
         isExternal = external
         name = external ? url.lastPathComponent : "Emerald"
-        unsaved = [:]
+        preferences = external ? url.standardizedFileURL.path : "device"
+        favorites = UserDefaults.standard.stringArray(forKey: preferences + ".favorites") ?? []
+        recent = UserDefaults.standard.stringArray(forKey: preferences + ".recent") ?? []
         revision += 1
         return true
     }
@@ -114,7 +198,7 @@ final class Library {
         guard let vault else { return nil }
         do {
             let text = try await Task.detached { try vault.read(path: path) }.value
-            return Draft(path: path, original: text, text: text)
+            return Draft(path: path, original: text)
         } catch {
             message = "Cannot open this note. \(reason(error))"
             return nil
@@ -124,19 +208,23 @@ final class Library {
     /// Returns the draft to keep editing. Its path changes if the text had to go to a new note.
     // shortcut: no NSFileCoordinator, add it if iCloud reports conflicts while both apps are open.
     func save(_ draft: Draft) -> Draft {
-        guard draft.text != draft.original, let vault else { return draft }
+        guard draft.isEdited, let vault else { return draft }
         do {
-            let path = try vault.save(path: draft.path, original: draft.original, text: draft.text)
+            let path = try vault.save(path: draft.path, original: draft.original, text: draft.contents)
             unsaved[draft.path] = nil
             revision += 1
             if path != draft.path {
                 message = "This note was changed somewhere else. Your version is saved as “\(path)”."
             }
-            return Draft(path: path, original: draft.text, text: draft.text)
+            return Draft(path: path, original: draft.contents)
         } catch {
             unsaved[draft.path] = draft
             message = "Could not save. Your text is kept while Emerald stays open. \(reason(error))"
             return draft
         }
     }
+}
+
+extension String {
+    var deletingSuffixMD: String { hasSuffix(".md") ? String(dropLast(3)) : self }
 }

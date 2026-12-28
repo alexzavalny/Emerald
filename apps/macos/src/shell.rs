@@ -8,7 +8,7 @@ fn section(ui: &mut Ui, label: &str) -> Rect {
         r.left_center() + vec2(10., 0.),
         label,
         bold(13.),
-        MUTED,
+        color::muted(),
     );
     r
 }
@@ -44,7 +44,11 @@ fn button(ui: &mut Ui, r: Rect, label: &str, color: Color32) -> bool {
         Align2::CENTER_CENTER,
         label,
         bold(16.),
-        if color == HOVER { TEXT } else { SIDE },
+        if color == color::hover() {
+            color::text()
+        } else {
+            color::side()
+        },
     );
     res.clicked()
 }
@@ -80,26 +84,32 @@ impl App {
                         vec2(left_width, r.height()),
                     );
                     let fill = if self.prefs.solid_sidebar {
-                        SIDE
+                        color::side()
                     } else {
-                        SIDE.gamma_multiply(0.55)
+                        color::side().gamma_multiply(0.55)
                     };
                     ui.painter().rect_filled(left, 0., fill);
                     self.sidebar(&mut child(ui, "sidebar", left));
                     r.min.x = left.right();
                 }
-                ui.painter().rect_filled(r, 0., BG);
+                ui.painter().rect_filled(r, 0., color::bg());
                 if left_shown > 0. {
-                    line(ui.painter(), r.left_top(), r.left_bottom(), LINE);
+                    line(ui.painter(), r.left_top(), r.left_bottom(), color::line());
                     r.min.x += 1.;
                 }
                 let top = r.with_max_y(r.top() + 50.);
                 self.toolbar(&mut child(ui, "bar", top), left_shown);
-                line(ui.painter(), top.left_bottom(), top.right_bottom(), LINE);
+                line(
+                    ui.painter(),
+                    top.left_bottom(),
+                    top.right_bottom(),
+                    color::line(),
+                );
                 r.min.y = top.bottom() + 1.;
                 if !self.error.is_empty() && self.dialog.is_none() {
                     let bar = r.with_max_y(r.top() + 38.);
-                    ui.painter().rect_filled(bar, 0., rgb(0x392327));
+                    ui.painter()
+                        .rect_filled(bar, 0., color::shade(0x392327, 0xfbe6e4));
                     let right = bar.right_center();
                     let end = if self.failed {
                         right.x - 193.
@@ -111,14 +121,14 @@ impl App {
                         bar.left_center() + vec2(14., 0.),
                         &self.error,
                         font(15.),
-                        RED,
+                        color::red(),
                     );
                     if self.failed {
                         if button(
                             ui,
                             Rect::from_center_size(right - vec2(132., 0.), vec2(101., 28.)),
                             "Save copy",
-                            MINT,
+                            color::mint(),
                         ) {
                             self.prompt(Dialog::Copy, "");
                         }
@@ -126,11 +136,19 @@ impl App {
                             ui,
                             Rect::from_center_size(right - vec2(41., 0.), vec2(72., 28.)),
                             "Reload",
-                            HOVER,
+                            color::hover(),
                         ) {
                             self.prompt(Dialog::Reload, "");
                         }
-                    } else if tool(ui, right - vec2(20., 0.), "close", "Dismiss", MUTED).clicked() {
+                    } else if tool(
+                        ui,
+                        right - vec2(20., 0.),
+                        "close",
+                        "Dismiss",
+                        color::muted(),
+                    )
+                    .clicked()
+                    {
                         self.error.clear();
                     }
                     r.min.y += 38.;
@@ -152,14 +170,14 @@ impl App {
                             "Your vault is empty"
                         },
                         bold(26.),
-                        TEXT,
+                        color::text(),
                     );
                     if self.scan.is_none() && !self.idx.notes.is_empty() {
                         if button(
                             ui,
                             Rect::from_center_size(center + vec2(0., 38.), vec2(188., 39.)),
                             "Search notes   ⌘ K",
-                            MINT,
+                            color::mint(),
                         ) {
                             self.prompt(Dialog::Search, "");
                         }
@@ -168,7 +186,7 @@ impl App {
                             ui,
                             Rect::from_center_size(center + vec2(0., 38.), vec2(148., 39.)),
                             "New note",
-                            MINT,
+                            color::mint(),
                         )
                     {
                         self.prompt(Dialog::New, "")
@@ -192,9 +210,15 @@ impl App {
                         pos2(r.right() - side_now * side_shown, r.top()),
                         vec2(side_now, r.height()),
                     );
-                    ui.painter().rect_filled(side, 0., rgb(0x15181d));
+                    ui.painter()
+                        .rect_filled(side, 0., color::shade(0x15181d, 0xfafbfc));
                     self.inspector(&mut child(ui, "inspector", side));
-                    line(ui.painter(), side.left_top(), side.left_bottom(), LINE);
+                    line(
+                        ui.painter(),
+                        side.left_top(),
+                        side.left_bottom(),
+                        color::line(),
+                    );
                     r.max.x = side.min.x - 1.;
                 }
                 if self.editor.jump.is_some() && self.editor.source.is_some() {
@@ -244,12 +268,7 @@ impl App {
                 }
             });
         if let Some(panel) = &mut self.ai {
-            if panel.show(
-                ctx,
-                &self.prefs.current,
-                &mut self.editor,
-                &mut self.prefs.solid_sidebar,
-            ) {
+            if panel.show(ctx, &mut self.prefs, &mut self.editor) {
                 self.ai = None;
             }
         } else if let Some(d) = self.dialog {
@@ -266,7 +285,7 @@ impl App {
             top.right_center() - vec2(26., 0.),
             "side",
             "Hide sidebar",
-            MUTED,
+            color::muted(),
         )
         .clicked()
         {
@@ -278,13 +297,20 @@ impl App {
         let mut body = child(ui, "list", content);
         let new = slot(&mut body, 38.);
         let res = click(&mut body, new, "New note");
-        body.painter()
-            .rect_filled(new, 8., if res.hovered() { rgb(0x7be9be) } else { MINT });
+        body.painter().rect_filled(
+            new,
+            8.,
+            if res.hovered() {
+                color::shade(0x7be9be, 0x096a4b)
+            } else {
+                color::mint()
+            },
+        );
         icon(
             body.painter(),
             new.left_center() + vec2(20., 0.),
             19.,
-            SIDE,
+            color::side(),
             "plus",
         );
         text(
@@ -292,14 +318,14 @@ impl App {
             new.left_center() + vec2(38., 0.),
             "New note",
             bold(16.),
-            SIDE,
+            color::side(),
         );
         body.painter().text(
             new.right_center() - vec2(12., 0.),
             Align2::RIGHT_CENTER,
             "⌘ N",
             font(14.),
-            rgb(0x285846),
+            color::shade(0x285846, 0xd2efe3),
         );
         if res.clicked() {
             self.prompt(Dialog::New, "");
@@ -344,7 +370,7 @@ impl App {
                     heading.right_center() - vec2(14., 0.),
                     "plus",
                     "New query",
-                    MUTED,
+                    color::muted(),
                 )
                 .clicked()
                 {
@@ -389,7 +415,7 @@ impl App {
                     head.right_center() - vec2(17., 0.),
                     "newfolder",
                     "New folder",
-                    MUTED,
+                    color::muted(),
                 )
                 .clicked()
                 {
@@ -400,7 +426,7 @@ impl App {
                     head.right_center() - vec2(47., 0.),
                     "refresh",
                     "Refresh files  ⌘ R",
-                    MUTED,
+                    color::muted(),
                 )
                 .clicked()
                     && self.save()
@@ -430,35 +456,43 @@ impl App {
                         p.rect_filled(
                             r.shrink2(vec2(0., 1.)),
                             6.,
-                            if selected { ACTIVE } else { HOVER },
+                            if selected {
+                                color::active()
+                            } else {
+                                color::hover()
+                            },
                         );
                     }
                     let color = if selected {
-                        MINT
+                        color::mint()
                     } else if res.hovered() {
-                        TEXT
+                        color::text()
                     } else {
-                        BODY
+                        color::body()
                     };
                     if *is_dir {
                         icon(
                             p,
                             pos + vec2(12., 0.),
                             13.,
-                            MUTED,
+                            color::muted(),
                             if self.prefs.collapsed.contains(path) {
                                 "right"
                             } else {
                                 "down"
                             },
                         );
-                        icon(p, pos + vec2(32., -1.), 17., MUTED, "folder");
+                        icon(p, pos + vec2(32., -1.), 17., color::muted(), "folder");
                     } else {
                         icon(
                             p,
                             pos + vec2(18., 0.),
                             16.,
-                            if selected { MINT } else { DIM },
+                            if selected {
+                                color::mint()
+                            } else {
+                                color::dim()
+                            },
                             "file",
                         );
                     }
@@ -478,7 +512,7 @@ impl App {
                             r.right_center() - vec2(16., 0.),
                             "plus",
                             "New note here",
-                            MUTED,
+                            color::muted(),
                         )
                         .clicked()
                     {
@@ -533,17 +567,22 @@ impl App {
                 }
             });
         let footer = r.with_min_y(r.bottom() - 54.);
-        line(ui.painter(), footer.left_top(), footer.right_top(), LINE);
+        line(
+            ui.painter(),
+            footer.left_top(),
+            footer.right_top(),
+            color::line(),
+        );
         let switch = footer.with_max_x(footer.right() - 48.).shrink(7.);
         let res = click(ui, switch, "Open a vault folder");
         if res.hovered() {
-            ui.painter().rect_filled(switch, 6., HOVER);
+            ui.painter().rect_filled(switch, 6., color::hover());
         }
         icon(
             ui.painter(),
             switch.left_center() + vec2(20., 0.),
             20.,
-            MUTED,
+            color::muted(),
             "vault",
         );
         let label = self
@@ -563,13 +602,13 @@ impl App {
             switch.left_center() + vec2(38., 0.),
             name,
             font(15.5),
-            BODY,
+            color::body(),
         );
         icon(
             ui.painter(),
             switch.right_center() - vec2(13., 0.),
             13.,
-            MUTED,
+            color::muted(),
             "down",
         );
         Popup::from_toggle_button_response(&res)
@@ -594,7 +633,7 @@ impl App {
             footer.right_center() - vec2(27., 0.),
             "help",
             "Keyboard shortcuts",
-            MUTED,
+            color::muted(),
         )
         .clicked()
         {
@@ -622,7 +661,15 @@ impl App {
         if hidden > 0. {
             // Clears the window buttons as the sidebar leaves.
             l.x += 77. * hidden;
-            if tool(ui, l, "side", "Show sidebar", MUTED.gamma_multiply(hidden)).clicked() {
+            if tool(
+                ui,
+                l,
+                "side",
+                "Show sidebar",
+                color::muted().gamma_multiply(hidden),
+            )
+            .clicked()
+            {
                 self.prefs.hide_left = false;
             }
             l.x += 37. * hidden;
@@ -634,9 +681,9 @@ impl App {
             "back",
             "Back  ⌘ [",
             if self.back.is_empty() && !self.graph && self.active_query.is_none() {
-                DIM
+                color::dim()
             } else {
-                BODY
+                color::body()
             },
         )
         .clicked()
@@ -648,28 +695,49 @@ impl App {
             l + vec2(33., 0.),
             "next",
             "Forward  ⌘ ]",
-            if self.forward.is_empty() { DIM } else { BODY },
+            if self.forward.is_empty() {
+                color::dim()
+            } else {
+                color::body()
+            },
         )
         .clicked()
         {
             self.history(true);
         }
         l.x += 62.;
-        line(ui.painter(), l - vec2(0., 9.), l + vec2(0., 9.), LINE);
+        line(
+            ui.painter(),
+            l - vec2(0., 9.),
+            l + vec2(0., 9.),
+            color::line(),
+        );
         l.x += 19.;
         let p = ui.painter().with_clip_rect(r.with_max_x(right.x - 143.));
         if let Some(query) = &self.active_query {
-            icon(&p, l + vec2(7., 0.), 18., MINT, "table");
-            text(&p, l + vec2(26., 0.), title(&query.path), font(16.), BODY);
-            if tool(ui, right, "close", "Close query", BODY).clicked() {
+            icon(&p, l + vec2(7., 0.), 18., color::mint(), "table");
+            text(
+                &p,
+                l + vec2(26., 0.),
+                title(&query.path),
+                font(16.),
+                color::body(),
+            );
+            if tool(ui, right, "close", "Close query", color::body()).clicked() {
                 self.active_query = None;
             }
             return;
         }
         if self.graph {
-            icon(&p, l + vec2(7., 0.), 18., MINT, "graph");
-            text(&p, l + vec2(26., 0.), "Graph view", font(16.), BODY);
-            if tool(ui, right, "close", "Close graph", BODY).clicked() {
+            icon(&p, l + vec2(7., 0.), 18., color::mint(), "graph");
+            text(
+                &p,
+                l + vec2(26., 0.),
+                "Graph view",
+                font(16.),
+                color::body(),
+            );
+            if tool(ui, right, "close", "Close graph", color::body()).clicked() {
                 self.toggle_graph();
             }
             return;
@@ -684,7 +752,7 @@ impl App {
             right - vec2(118., 0.),
             if fav { "fav" } else { "star" },
             "Toggle favorite  ⌘ D",
-            if fav { GOLD } else { MUTED },
+            if fav { color::gold() } else { color::muted() },
         )
         .clicked()
         {
@@ -696,16 +764,22 @@ impl App {
             "code",
             "Toggle Markdown source  ⌘ /",
             if self.editor.source.is_some() {
-                MINT
+                color::mint()
             } else {
-                MUTED
+                color::muted()
             },
         )
         .clicked()
         {
             self.editor.toggle_source();
         }
-        let menu = tool(ui, right - vec2(44., 0.), "more", "Note actions", BODY);
+        let menu = tool(
+            ui,
+            right - vec2(44., 0.),
+            "more",
+            "Note actions",
+            color::body(),
+        );
         Popup::from_toggle_button_response(&menu)
             .frame(popup())
             .show(|ui| {
@@ -745,7 +819,11 @@ impl App {
             right,
             "panels",
             "Toggle note details",
-            if self.prefs.hide_right { DIM } else { BODY },
+            if self.prefs.hide_right {
+                color::dim()
+            } else {
+                color::body()
+            },
         )
         .clicked()
         {
@@ -758,7 +836,7 @@ impl App {
 
     fn status(&self, ui: &mut Ui) {
         let r = ui.max_rect();
-        line(ui.painter(), r.left_top(), r.right_top(), LINE);
+        line(ui.painter(), r.left_top(), r.right_top(), color::line());
         let l = r.left_center() + vec2(20., 0.);
         let state = if self.failed {
             "Unsaved"
@@ -771,14 +849,24 @@ impl App {
             ui.painter(),
             l + vec2(6., 0.),
             15.,
-            if self.failed { RED } else { MINT },
+            if self.failed {
+                color::red()
+            } else {
+                color::mint()
+            },
             if self.dirty.is_some() {
                 "more"
             } else {
                 "check"
             },
         );
-        text(ui.painter(), l + vec2(20., 0.), state, font(13.5), MUTED);
+        text(
+            ui.painter(),
+            l + vec2(20., 0.),
+            state,
+            font(13.5),
+            color::muted(),
+        );
         let words = if self.words == 1 {
             "1 word".to_owned()
         } else {
@@ -801,7 +889,7 @@ impl App {
             Align2::RIGHT_CENTER,
             info,
             font(13.5),
-            MUTED,
+            color::muted(),
         );
     }
 
@@ -813,7 +901,7 @@ impl App {
                 ui.painter(),
                 r.left_center() + vec2(9., 0.),
                 17.,
-                MUTED,
+                color::muted(),
                 symbol,
             );
             text(
@@ -821,7 +909,7 @@ impl App {
                 r.left_center() + vec2(28., 0.),
                 s,
                 bold(16.5),
-                TEXT,
+                color::text(),
             );
             r
         };
@@ -836,7 +924,7 @@ impl App {
                     head.right_center() - vec2(10., 0.),
                     "expand",
                     "Open graph",
-                    MUTED,
+                    color::muted(),
                 )
                 .clicked();
                 ui.add_space(10.);
@@ -872,19 +960,19 @@ impl App {
                         let res = click(ui, r, &label);
                         let active = current.map_or(!any, |at| at == i);
                         if res.hovered() {
-                            ui.painter().rect_filled(r, 6., HOVER);
+                            ui.painter().rect_filled(r, 6., color::hover());
                         }
                         let x = r.left() + 4.;
                         ui.painter().line_segment(
                             [pos2(x, r.top()), pos2(x, r.bottom())],
-                            (2., if active { MINT } else { LINE }),
+                            (2., if active { color::mint() } else { color::line() }),
                         );
                         text(
                             &ui.painter_at(r),
                             r.left_center() + vec2(18. + depth.saturating_sub(2) as f32 * 10., 0.),
                             &label,
                             font(15.),
-                            if active { MINT } else { BODY },
+                            if active { color::mint() } else { color::body() },
                         );
                         if res.clicked() {
                             selected = Some(i);
@@ -902,7 +990,7 @@ impl App {
                         r.left_center(),
                         "No headings yet",
                         font(15.),
-                        MUTED,
+                        color::muted(),
                     );
                 }
                 ui.add_space(20.);
@@ -910,14 +998,17 @@ impl App {
                 ui.add_space(14.);
                 let head = header(ui, "Backlinks", "link");
                 let count = head.right_center() - vec2(12., 0.);
-                ui.painter()
-                    .rect_filled(Rect::from_center_size(count, vec2(24., 20.)), 5., HOVER);
+                ui.painter().rect_filled(
+                    Rect::from_center_size(count, vec2(24., 20.)),
+                    5.,
+                    color::hover(),
+                );
                 ui.painter().text(
                     count,
                     Align2::CENTER_CENTER,
                     self.backlinks.len().to_string(),
                     font(14.),
-                    BODY,
+                    color::body(),
                 );
                 ui.add_space(9.);
                 if self.backlinks.is_empty() {
@@ -927,7 +1018,7 @@ impl App {
                         r.left_center(),
                         "No incoming links",
                         font(15.),
-                        MUTED,
+                        color::muted(),
                     );
                 }
                 let mut target = None;
@@ -943,25 +1034,32 @@ impl App {
                         s.format.font_id = font(14.5);
                         s.format.line_height = Some(20.);
                         s.format.underline = Stroke::NONE;
-                        if s.format.color != MINT {
-                            s.format.color = MUTED
+                        if s.format.color != color::mint() {
+                            s.format.color = color::muted()
                         }
                     }
                     let g = ui.fonts_mut(|f| f.layout_job(inline.job));
                     let r = slot(ui, g.size().y + 40.);
                     let res = click(ui, r, path);
                     if res.hovered() {
-                        ui.painter().rect_filled(r, 6., HOVER);
+                        ui.painter().rect_filled(r, 6., color::hover());
                     }
-                    icon(ui.painter(), r.min + vec2(9., 12.), 15., MUTED, "file");
+                    icon(
+                        ui.painter(),
+                        r.min + vec2(9., 12.),
+                        15.,
+                        color::muted(),
+                        "file",
+                    );
                     text(
                         &ui.painter_at(r),
                         r.min + vec2(24., 12.),
                         title(path),
                         bold(15.),
-                        BODY,
+                        color::body(),
                     );
-                    ui.painter().galley(r.min + vec2(0., 27.), g, MUTED);
+                    ui.painter()
+                        .galley(r.min + vec2(0., 27.), g, color::muted());
                     if res.clicked() {
                         target = Some(path.clone());
                     }
@@ -1033,6 +1131,12 @@ impl App {
             ),
             Help => ("Keyboard shortcuts", "Done", ""),
         };
+        let location = format!("In {}", self.target.replace('/', " / "));
+        let detail = if matches!(d, New | Folder) && !self.target.is_empty() {
+            &location
+        } else {
+            detail
+        };
         let mut accept = false;
         let mut cancel = false;
         let result = Modal::new("dialog".into())
@@ -1040,13 +1144,19 @@ impl App {
             .show(ctx, |ui| {
                 ui.set_width(if d == Search { 525. } else { 427. });
                 let h = slot(ui, 31.);
-                text(ui.painter(), h.left_center(), heading, bold(22.), TEXT);
+                text(
+                    ui.painter(),
+                    h.left_center(),
+                    heading,
+                    bold(22.),
+                    color::text(),
+                );
                 cancel = tool(
                     ui,
                     h.right_center() - vec2(12., 0.),
                     "close",
                     "Close",
-                    MUTED,
+                    color::muted(),
                 )
                 .clicked();
                 ui.add_space(16.);
@@ -1078,18 +1188,24 @@ impl App {
                                 ("Bold / italic", "⌘ B  /  ⌘ I"),
                             ] {
                                 let r = slot(ui, 26.);
-                                text(ui.painter(), r.left_center(), title, font(16.), BODY);
+                                text(
+                                    ui.painter(),
+                                    r.left_center(),
+                                    title,
+                                    font(16.),
+                                    color::body(),
+                                );
                                 ui.painter().text(
                                     r.right_center(),
                                     Align2::RIGHT_CENTER,
                                     key,
                                     bold(15.),
-                                    MINT,
+                                    color::mint(),
                                 );
                             }
                         });
                 } else if matches!(d, Delete | Reload) {
-                    ui.label(RichText::new(&self.target).size(18.).color(TEXT));
+                    ui.label(RichText::new(&self.target).size(18.).color(color::text()));
                 } else {
                     let id = ui.id().with("query");
                     let previous = self.choice;
@@ -1106,7 +1222,7 @@ impl App {
                         TextEdit::singleline(&mut self.query)
                             .id(id)
                             .font(font(18.))
-                            .text_color(TEXT)
+                            .text_color(color::text())
                             .hint_text(if d == Search {
                                 "Search titles, text or #tags"
                             } else if d == Query
@@ -1125,9 +1241,7 @@ impl App {
                         field.request_focus();
                         let mut state = text_edit::TextEditState::default();
                         let len = self.query.chars().count();
-                        let start = if matches!(d, New | Folder) && self.query.ends_with('/') {
-                            len
-                        } else if d == Rename {
+                        let start = if d == Rename {
                             self.query
                                 .rsplit_once('/')
                                 .map_or(0, |(dir, _)| dir.chars().count() + 1)
@@ -1171,10 +1285,18 @@ impl App {
                                         ui.painter().rect_filled(
                                             r,
                                             6.,
-                                            if self.choice == j { ACTIVE } else { HOVER },
+                                            if self.choice == j {
+                                                color::active()
+                                            } else {
+                                                color::hover()
+                                            },
                                         );
                                     }
-                                    let c = if j == self.choice { MINT } else { TEXT };
+                                    let c = if j == self.choice {
+                                        color::mint()
+                                    } else {
+                                        color::text()
+                                    };
                                     icon(
                                         ui.painter(),
                                         r.left_center() + vec2(18., 0.),
@@ -1194,7 +1316,7 @@ impl App {
                                         r.min + vec2(36., 33.),
                                         &hit.preview(&self.idx.notes[key]),
                                         font(14.),
-                                        MUTED,
+                                        color::muted(),
                                     );
                                     if res.clicked() {
                                         self.choice = j;
@@ -1207,11 +1329,11 @@ impl App {
                 }
                 if !detail.is_empty() {
                     ui.add_space(12.);
-                    ui.label(RichText::new(detail).color(MUTED).size(15.));
+                    ui.label(RichText::new(detail).color(color::muted()).size(15.));
                 }
                 if !self.error.is_empty() {
                     ui.add_space(10.);
-                    ui.colored_label(RED, &self.error);
+                    ui.colored_label(color::red(), &self.error);
                 }
                 ui.add_space(16.);
                 if d == Search && !self.results.is_empty() {
@@ -1221,14 +1343,14 @@ impl App {
                         r.left_center(),
                         &format!("{} notes", self.results.len()),
                         font(14.),
-                        MUTED,
+                        color::muted(),
                     );
                     ui.painter().text(
                         r.right_center(),
                         Align2::RIGHT_CENTER,
                         "↑ ↓ Navigate       Enter Open       Esc Close",
                         font(14.),
-                        MUTED,
+                        color::muted(),
                     );
                 } else {
                     let r = slot(ui, 35.);
@@ -1237,9 +1359,9 @@ impl App {
                         r.with_min_x(r.right() - 137.),
                         ok,
                         if matches!(d, Delete | Reload) {
-                            RED
+                            color::red()
                         } else {
-                            MINT
+                            color::mint()
                         },
                     );
                     if d != Help {
@@ -1247,7 +1369,7 @@ impl App {
                             ui,
                             r.with_min_x(r.right() - 237.).with_max_x(r.right() - 147.),
                             "Cancel",
-                            HOVER,
+                            color::hover(),
                         );
                     }
                 }

@@ -148,10 +148,14 @@ impl Panel {
 
     fn credentials(&mut self, ui: &mut Ui) -> bool {
         ui.horizontal(|ui| {
-            ui.label(RichText::new("OpenAI API key").size(15.).color(TEXT));
+            ui.label(
+                RichText::new("OpenAI API key")
+                    .size(15.)
+                    .color(color::text()),
+            );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.hyperlink_to(
-                    RichText::new("Get a key").size(13.).color(MINT),
+                    RichText::new("Get a key").size(13.).color(color::mint()),
                     "https://platform.openai.com/api-keys",
                 );
             });
@@ -166,7 +170,7 @@ impl Panel {
             TextEdit::singleline(&mut self.key)
                 .id_salt("openai_key")
                 .password(true)
-                .hint_text(RichText::new(hint).color(MUTED)),
+                .hint_text(RichText::new(hint).color(color::muted())),
         );
         // Never retain credentials in the widget's undo history.
         if let Some(mut state) = TextEdit::load_state(ui.ctx(), field.id) {
@@ -182,7 +186,7 @@ impl Panel {
             ui.label(
                 RichText::new("Stored in macOS Keychain. Usage is billed by OpenAI.")
                     .size(12.)
-                    .color(MUTED),
+                    .color(color::muted()),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let key = self.key.trim();
@@ -249,7 +253,7 @@ impl Panel {
             ui,
             TextEdit::singleline(&mut self.prompt)
                 .id_salt("generation_prompt")
-                .hint_text(RichText::new("What would you like to write?").color(MUTED)),
+                .hint_text(RichText::new("What would you like to write?").color(color::muted())),
         );
         if std::mem::take(&mut self.focus) {
             field.request_focus();
@@ -278,7 +282,7 @@ impl Panel {
                         .add(
                             Button::new(RichText::new(name).size(13.))
                                 .corner_radius(14)
-                                .stroke(Stroke::new(1.0_f32, rgb(0x3c434c)))
+                                .stroke(Stroke::new(1.0_f32, color::shade(0x3c434c, 0xcfd5dc)))
                                 .min_size(vec2(0., 27.)),
                         )
                         .clicked()
@@ -290,7 +294,7 @@ impl Panel {
             });
         } else {
             ScrollArea::vertical().max_height(180.).show(ui, |ui| {
-                ui.label(RichText::new(&self.preview).size(16.).color(TEXT));
+                ui.label(RichText::new(&self.preview).size(16.).color(color::text()));
             });
         }
         ui.add_space(6.);
@@ -306,7 +310,7 @@ impl Panel {
                         "Only your prompt and this block go to OpenAI."
                     })
                     .size(12.)
-                    .color(MUTED),
+                    .color(color::muted()),
                 );
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -377,13 +381,7 @@ impl Panel {
         done
     }
 
-    pub fn show(
-        &mut self,
-        ctx: &Context,
-        path: &str,
-        editor: &mut Editor,
-        solid: &mut bool,
-    ) -> bool {
+    pub fn show(&mut self, ctx: &Context, prefs: &mut Prefs, editor: &mut Editor) -> bool {
         let modal = Modal::new("ai".into())
             .frame(popup().corner_radius(16).inner_margin(18))
             .show(ctx, |ui| {
@@ -397,7 +395,7 @@ impl Panel {
                     ui.painter(),
                     h.left_center() + vec2(10., 0.),
                     20.,
-                    MINT,
+                    color::mint(),
                     if self.settings { "settings" } else { "spark" },
                 );
                 if !self.settings
@@ -407,7 +405,7 @@ impl Panel {
                         h.right_center() - vec2(44., 0.),
                         "settings",
                         "AI settings",
-                        MUTED,
+                        color::muted(),
                     )
                     .clicked()
                 {
@@ -424,32 +422,87 @@ impl Panel {
                         "Generate with AI"
                     },
                     bold(17.),
-                    TEXT,
+                    color::text(),
                 );
                 let close = tool(
                     ui,
                     h.right_center() - vec2(12., 0.),
                     "close",
                     "Close",
-                    MUTED,
+                    color::muted(),
                 )
                 .clicked();
                 ui.add_space(3.);
                 let done = if self.settings {
-                    if switch(ui, "Glass sidebar", !*solid) {
-                        *solid = !*solid;
+                    appearance(ui, &mut prefs.light);
+                    if switch(ui, "Glass sidebar", !prefs.solid_sidebar) {
+                        prefs.solid_sidebar = !prefs.solid_sidebar;
                     }
                     ui.separator();
                     self.credentials(ui)
                 } else {
-                    self.compose(ui, path, editor)
+                    self.compose(ui, &prefs.current, editor)
                 };
                 if !self.error.is_empty() {
-                    ui.colored_label(RED, &self.error);
+                    ui.colored_label(color::red(), &self.error);
                 }
                 close || done
             });
         modal.inner || modal.should_close()
+    }
+}
+
+fn appearance(ui: &mut Ui, light: &mut Option<bool>) {
+    let r = slot(ui, 30.);
+    text(
+        ui.painter(),
+        r.left_center(),
+        "Appearance",
+        font(15.),
+        color::text(),
+    );
+    let track = r.with_min_x(r.right() - 228.);
+    ui.painter().rect(
+        track,
+        8,
+        color::bg(),
+        (1., color::border()),
+        StrokeKind::Inside,
+    );
+    for (i, (label, value)) in [
+        ("System", None),
+        ("Light", Some(true)),
+        ("Dark", Some(false)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let part = Rect::from_min_size(
+            track.min + vec2(i as f32 * 76., 0.),
+            vec2(76., track.height()),
+        )
+        .shrink(3.);
+        let on = *light == value;
+        let res = click(ui, part, label);
+        res.widget_info(|| WidgetInfo::selected(WidgetType::RadioButton, res.enabled(), on, label));
+        let p = ui.painter();
+        if on || res.hovered() {
+            p.rect_filled(part, 6, if on { color::mint() } else { color::hover() });
+        }
+        if res.has_focus() {
+            p.rect_stroke(part, 6, (1.5, color::text()), StrokeKind::Outside);
+        }
+        p.text(
+            part.center(),
+            Align2::CENTER_CENTER,
+            label,
+            font(13.5),
+            if on { color::bg() } else { color::body() },
+        );
+        if res.clicked() {
+            *light = value;
+            set_theme(ui.ctx(), value);
+        }
     }
 }
 
@@ -458,17 +511,34 @@ fn switch(ui: &mut Ui, label: &str, on: bool) -> bool {
     let res = click(ui, r, label);
     res.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, res.enabled(), on, label));
     let p = ui.painter();
-    text(p, r.left_center(), label, font(15.), TEXT);
+    text(p, r.left_center(), label, font(15.), color::text());
     let track = Rect::from_center_size(r.right_center() - vec2(19., 0.), vec2(36., 20.));
-    p.rect_filled(track, 10, if on { MINT } else { rgb(0x414852) });
+    p.rect_filled(
+        track,
+        10,
+        if on {
+            color::mint()
+        } else {
+            color::shade(0x414852, 0x858f9b)
+        },
+    );
     if res.has_focus() {
-        p.rect_stroke(track.expand(2.), 12, (1.5, TEXT), StrokeKind::Outside);
+        p.rect_stroke(
+            track.expand(2.),
+            12,
+            (1.5, color::text()),
+            StrokeKind::Outside,
+        );
     }
     let x = if on { 8. } else { -8. };
     p.circle_filled(
         track.center() + vec2(x, 0.),
         7.5,
-        if on { BG } else { TEXT },
+        if on {
+            color::bg()
+        } else {
+            color::shade(0xf0f2f5, 0xffffff)
+        },
     );
     res.clicked()
 }
