@@ -246,6 +246,33 @@ fn overflow_tabs_stay_in_place_and_close_independently() {
 }
 
 #[test]
+fn window_title_follows_the_open_note() {
+    let root = tempfile::tempdir().unwrap();
+    vault::create(root.path(), "A.md", b"Ay").unwrap();
+    vault::create(root.path(), "Work/B.md", b"Bee").unwrap();
+    let mut t = UiTest::open(root.path());
+    let sent = |t: &mut UiTest, shown: &str| {
+        let mut raw = RawInput::default();
+        raw.viewports.entry(ViewportId::ROOT).or_default().title = Some(shown.into());
+        let out = t.ctx.run(raw, |ctx| {
+            t.app.update(ctx, &mut eframe::Frame::_new_kittest())
+        });
+        out.viewport_output[&ViewportId::ROOT]
+            .commands
+            .iter()
+            .find_map(|c| match c {
+                ViewportCommand::Title(s) => Some(s.clone()),
+                _ => None,
+            })
+    };
+    assert!(t.app.open("Work/B.md", true));
+    assert_eq!(sent(&mut t, "A").as_deref(), Some("B"));
+    assert_eq!(sent(&mut t, "B"), None);
+    t.app.clear_note();
+    assert_eq!(sent(&mut t, "B").as_deref(), Some("Emerald"));
+}
+
+#[test]
 fn tab_session_rename_trash_and_external_changes() {
     let root = tempfile::tempdir().unwrap();
     let source = "# Title\nFirst\n## Sub\nChild\n# Next";
@@ -583,7 +610,13 @@ fn image_command_requests_picker_without_changing_note() {
             },
             |ctx| {
                 CentralPanel::default().show(ctx, |ui| {
-                    if let Some(a) = editor.show(ui, dir.path(), "Test.md", &Index::default()) {
+                    if let Some(a) = editor.show(
+                        ui,
+                        dir.path(),
+                        "Test.md",
+                        &Index::default(),
+                        &mut live::Live::new(),
+                    ) {
                         action = Some(a);
                     }
                 });
@@ -1012,18 +1045,18 @@ fn tree_menu_targets_inactive_note_and_confirms_delete() {
         t.frame(vec![]);
         t.click(pos + vec2(50., offset));
     };
-    menu(&mut t, 22.);
+    menu(&mut t, 55.);
     assert!(t.app.dialog == Some(Dialog::Rename));
     assert_eq!(t.app.query, "B");
     t.type_text("C");
     t.key(Key::Enter, Modifiers::NONE);
     assert_eq!(fs::read(root.path().join("C.md")).unwrap(), b"Beta");
-    menu(&mut t, 55.);
+    menu(&mut t, 88.);
     assert!(t.app.dialog == Some(Dialog::Delete));
     assert_eq!(t.app.target, "C.md");
     t.key(Key::Escape, Modifiers::NONE);
     assert!(root.path().join("C.md").exists());
-    menu(&mut t, 55.);
+    menu(&mut t, 88.);
     t.key(Key::Enter, Modifiers::NONE);
     assert!(!root.path().join("C.md").exists());
     assert_eq!(t.app.prefs.current, "A.md");
@@ -1322,4 +1355,108 @@ fn settings_switch_the_theme() {
     }
     assert_ne!(seen[0], seen[1]);
     assert_eq!(seen[1], seen[2]);
+}
+
+#[test]
+fn live_movie_picker_settings_cache_and_undo() {
+    let root = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let mut t = UiTest::open(root.path());
+    t.key(Key::N, Modifiers::COMMAND);
+    t.type_text("Movies");
+    t.key(Key::Enter, Modifiers::NONE);
+    t.type_text("/live");
+    t.key(Key::Enter, Modifiers::NONE);
+    assert!(t.app.picker.is_none());
+    t.key(Key::Enter, Modifiers::NONE);
+    assert!(t.app.picker.is_some());
+    assert!(t.app.ai.is_some());
+    t.type_text("test-key");
+    t.key(Key::Enter, Modifiers::NONE);
+    assert!(t.app.live.configured());
+    assert!(t.app.ai.is_none());
+    assert_eq!(t.app.editor.markdown(), "/live");
+    t.app.live.fixture(cache.path());
+    t.type_text("matrix");
+    t.key(Key::Enter, Modifiers::NONE);
+    assert!(t.app.picker.is_none());
+    let source = "![The Matrix](imdb:tt0133093)\n";
+    assert_eq!(t.app.editor.markdown(), source);
+    let start = Instant::now();
+    while !t.app.live.loaded() {
+        assert!(start.elapsed() < Duration::from_secs(2));
+        t.frame(vec![]);
+    }
+    assert_eq!(t.app.editor.markdown(), source);
+    t.key(Key::Z, Modifiers::COMMAND);
+    assert_eq!(t.app.editor.markdown(), "/live");
+}
+
+#[test]
+fn live_menu_accepts_mouse_selection() {
+    let root = tempfile::tempdir().unwrap();
+    let mut t = UiTest::open(root.path());
+    t.key(Key::N, Modifiers::COMMAND);
+    t.type_text("Movies");
+    t.key(Key::Enter, Modifiers::NONE);
+    t.type_text("/live");
+    for _ in 0..2 {
+        t.frame(vec![]);
+        let rect = t.ctx.memory(|m| m.area_rect("suggest")).unwrap();
+        t.click(rect.center_top() + vec2(0., 21.));
+    }
+    assert!(t.app.picker.is_some());
+}
+
+#[test]
+fn chess_result_insert_and_grow_card() {
+    let root = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let mut t = UiTest::open(root.path());
+    t.app.live.standing_fixture(cache.path());
+    t.key(Key::N, Modifiers::COMMAND);
+    t.type_text("Results");
+    t.key(Key::Enter, Modifiers::NONE);
+    t.type_text("/chess");
+    t.key(Key::Enter, Modifiers::NONE);
+    t.type_text("Jane");
+    t.key(Key::Enter, Modifiers::NONE);
+    let start = Instant::now();
+    while !t.app.live.loaded() {
+        assert!(start.elapsed() < Duration::from_secs(2));
+        t.frame(vec![]);
+    }
+    t.frame(vec![]);
+    let source = "![Jane Doe · Riga Open](chess-results:1234567/12)\n";
+    assert_eq!(t.app.editor.markdown(), source);
+    t.key(Key::Z, Modifiers::COMMAND);
+    assert_eq!(t.app.editor.markdown(), "/chess");
+}
+
+#[test]
+fn fide_without_movie_key_search_insert_render_and_undo() {
+    let root = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let mut t = UiTest::open(root.path());
+    t.app.live.player_fixture(cache.path());
+    t.key(Key::N, Modifiers::COMMAND);
+    t.type_text("Players");
+    t.key(Key::Enter, Modifiers::NONE);
+    t.type_text("/fide");
+    t.key(Key::Enter, Modifiers::NONE);
+    assert!(t.app.ai.is_none());
+    assert_eq!(
+        t.app.picker.as_ref().unwrap().provider,
+        live::Provider::Fide
+    );
+    t.type_text("Magnus");
+    t.key(Key::Enter, Modifiers::NONE);
+    let start = Instant::now();
+    while !t.app.live.loaded() {
+        assert!(start.elapsed() < Duration::from_secs(2));
+        t.frame(vec![]);
+    }
+    assert_eq!(t.app.editor.markdown(), "![Magnus Carlsen](fide:1503014)\n");
+    t.key(Key::Z, Modifiers::COMMAND);
+    assert_eq!(t.app.editor.markdown(), "/fide");
 }

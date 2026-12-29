@@ -112,6 +112,8 @@ pub struct Panel {
     saved: bool,
     // Read on the first Generate, then reused only for this dialog.
     credential: Option<String>,
+    movie_key: String,
+    movie_focus: bool,
     key: String,
     prompt: String,
     pending: Option<mpsc::Receiver<Reply>>,
@@ -144,6 +146,79 @@ impl Panel {
             block: block.clone(),
         });
         panel
+    }
+
+    pub fn movie_settings() -> Self {
+        Self {
+            focus: false,
+            movie_focus: true,
+            ..Self::settings()
+        }
+    }
+
+    fn movie_credentials(&mut self, ui: &mut Ui, live: &mut live::Live) -> bool {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("IMDb · OMDb API key")
+                    .size(15.)
+                    .color(color::text()),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.hyperlink_to(
+                    RichText::new("Get a key").size(13.).color(color::mint()),
+                    "https://www.omdbapi.com/apikey.aspx",
+                );
+            });
+        });
+        let hint = if live.configured() {
+            "Key saved. Paste a new one to replace it."
+        } else {
+            "OMDb API key"
+        };
+        let field = input(
+            ui,
+            TextEdit::singleline(&mut self.movie_key)
+                .id_salt("omdb_key")
+                .password(true)
+                .hint_text(hint),
+        );
+        if let Some(mut state) = TextEdit::load_state(ui.ctx(), field.id) {
+            state.clear_undoer();
+            state.store(ui.ctx(), field.id);
+        }
+        if std::mem::take(&mut self.movie_focus) {
+            field.request_focus()
+        }
+        ui.horizontal(|ui| {
+            ui.set_height(32.);
+            ui.label(
+                RichText::new("Stored in plain text on this Mac.")
+                    .size(12.)
+                    .color(color::muted()),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let key = self.movie_key.trim();
+                let submit = if key.is_empty() {
+                    live.configured() && secondary(ui, "Remove key")
+                } else {
+                    primary(ui, "Save key").clicked()
+                        || field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))
+                };
+                if !submit {
+                    return false;
+                }
+                if !key.bytes().all(|b| b.is_ascii_graphic()) {
+                    self.error = "Check the key for spaces or invalid characters.".into();
+                } else if live.set_key(key).is_err() {
+                    self.error = "Couldn’t update the local OMDb key.".into();
+                } else {
+                    return true;
+                }
+                false
+            })
+            .inner
+        })
+        .inner
     }
 
     fn credentials(&mut self, ui: &mut Ui) -> bool {
@@ -381,7 +456,13 @@ impl Panel {
         done
     }
 
-    pub fn show(&mut self, ctx: &Context, prefs: &mut Prefs, editor: &mut Editor) -> bool {
+    pub fn show(
+        &mut self,
+        ctx: &Context,
+        prefs: &mut Prefs,
+        editor: &mut Editor,
+        live: &mut live::Live,
+    ) -> bool {
         let modal = Modal::new("ai".into())
             .frame(popup().corner_radius(16).inner_margin(18))
             .show(ctx, |ui| {
@@ -439,7 +520,9 @@ impl Panel {
                         prefs.solid_sidebar = !prefs.solid_sidebar;
                     }
                     ui.separator();
-                    self.credentials(ui)
+                    let saved = self.credentials(ui);
+                    ui.separator();
+                    saved || self.movie_credentials(ui, live)
                 } else {
                     self.compose(ui, &prefs.current, editor)
                 };

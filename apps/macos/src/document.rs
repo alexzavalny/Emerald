@@ -288,7 +288,7 @@ impl Document {
         // A paragraph at the edge of a grid must never become part of its last cell.
         if matches!(
             b.kind(),
-            Kind::Table | Kind::Image | Kind::Divider | Kind::Code
+            Kind::Table | Kind::Live | Kind::Image | Kind::Divider | Kind::Code
         ) {
             if self.blocks[i] == Block::default() {
                 self.change(i..i + 1, vec![], Caret(i, 0));
@@ -297,7 +297,7 @@ impl Document {
         }
         if matches!(
             self.blocks[i].kind(),
-            Kind::Table | Kind::Image | Kind::Divider | Kind::Code
+            Kind::Table | Kind::Live | Kind::Image | Kind::Divider | Kind::Code
         ) && b != Block::default()
         {
             return Caret(i, 0);

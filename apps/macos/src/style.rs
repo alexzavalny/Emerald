@@ -311,6 +311,16 @@ pub fn icon(p: &Painter, mid: Pos2, s: f32, c: Color32, name: &str) {
                 }
             }
         }
+        "reload" => {
+            let arc = (0..=20)
+                .map(|i| {
+                    let a = (-45. + 15. * i as f32).to_radians();
+                    pt(12. + 8.5 * a.cos(), 12. - 8.5 * a.sin())
+                })
+                .collect();
+            p.add(Shape::line(arc, stroke));
+            path(&[(20, 12), (20, 18), (14, 18)]);
+        }
         "check" => path(&[(4, 12), (10, 18), (20, 6)]),
         "expand" => {
             path(&[(14, 4), (20, 4), (20, 10)]);

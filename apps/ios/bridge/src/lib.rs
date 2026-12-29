@@ -209,6 +209,14 @@ fn styled(b: &Block) -> StyledBlock {
             hidden.push(range(&source, 0..source.len()));
             BlockKind::Divider
         }
+        Kind::Live => {
+            // Keep the source intact while showing the fallback title in reading mode.
+            let reference = emerald_core::live_block::LiveBlockRef::parse(&b.text).unwrap();
+            let start = from + 2;
+            hidden.push(range(&source, 0..start));
+            hidden.push(range(&source, start + reference.label.len()..source.len()));
+            BlockKind::Text
+        }
         Kind::Image => {
             hidden.push(all);
             BlockKind::Image {

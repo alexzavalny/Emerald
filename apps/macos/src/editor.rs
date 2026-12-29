@@ -1,4 +1,5 @@
 mod grid;
+use crate::live::{LiveBlockRef, Provider};
 
 use crate::{
     document::*,
@@ -21,11 +22,18 @@ use std::{
 };
 
 pub enum Action {
+    PickLive(usize, Provider),
+    MovieSettings,
     Generate(usize),
     Link(String),
     Rename,
     PickImage(Range<usize>),
 }
+const LIVE_PROVIDERS: &[(&str, Provider, &str)] = &[
+    ("IMDb", Provider::Imdb, "image"),
+    ("FIDE", Provider::Fide, "♞"),
+    ("Chess results", Provider::ChessResults, "♜"),
+];
 type Suggestion = (String, String, String);
 pub struct Editor {
     pub doc: Document,
@@ -45,6 +53,7 @@ pub struct Editor {
     action: Option<Action>,
     dragging: Option<usize>,
     choice: usize,
+    live_menu: bool,
     dismissed: bool,
     serial: u64,
     zoom: Vec<usize>,
@@ -127,6 +136,7 @@ impl Editor {
             action: None,
             dragging: None,
             choice: 0,
+            live_menu: false,
             dismissed: false,
             serial: 0,
             zoom: vec![],
@@ -292,7 +302,7 @@ impl Editor {
 
     fn display_kind(&self, i: usize) -> Kind {
         match self.doc.blocks[i].kind() {
-            kind @ (Kind::Code | Kind::Image | Kind::Divider | Kind::Table) => kind,
+            kind @ (Kind::Code | Kind::Live | Kind::Image | Kind::Divider | Kind::Table) => kind,
             _ if self.zoom.last() == Some(&i) => Kind::Heading(1),
             kind => kind,
         }
@@ -328,6 +338,7 @@ impl Editor {
         self.focus = Some(self.caret);
         self.active = None;
         self.dismissed = false;
+        self.live_menu = false;
         self.choice = 0;
     }
     fn modified(&mut self, pos: Caret) {
@@ -476,9 +487,24 @@ impl Editor {
             && before == b.text
         {
             let q = query.to_lowercase();
+            let matches = |p: Provider| q.len() >= 2 && p.scheme().starts_with(&q) && q != "im";
+            if self.live_menu || LIVE_PROVIDERS.iter().any(|(_, p, _)| matches(*p)) {
+                return Some((
+                    0,
+                    LIVE_PROVIDERS
+                        .iter()
+                        .copied()
+                        .filter(|(_, p, _)| self.live_menu || matches(*p))
+                        .map(|(name, p, icon)| (name.into(), p.scheme().into(), icon.into()))
+                        .collect(),
+                ));
+            }
             let items = TYPES
                 .iter()
-                .chain([&("AI Generate…", "ai", "spark")])
+                .chain([
+                    &("Live Blocks   ›", "live", "link"),
+                    &("AI Generate…", "ai", "spark"),
+                ])
                 .filter(|(label, _, _)| label.to_lowercase().contains(&q))
                 .map(|(label, prefix, icon)| {
                     (label.to_string(), prefix.to_string(), icon.to_string())
@@ -524,6 +550,12 @@ impl Editor {
             self.choice = (self.choice + n - 1) % n
         }
         if key(ui, Modifiers::NONE, Key::Escape) {
+            if self.live_menu {
+                self.live_menu = false;
+                self.choice = 0;
+                ui.ctx().request_repaint();
+                return false;
+            }
             self.dismissed = true;
             return false;
         }
@@ -550,7 +582,7 @@ impl Editor {
                         if self.choice == j {
                             ui.painter().rect_filled(r, 5., color::active());
                         }
-                        if matches!(symbol.as_str(), "image" | "spark" | "table") {
+                        if matches!(symbol.as_str(), "image" | "spark" | "table" | "link") {
                             icon(
                                 ui.painter(),
                                 r.left_center() + vec2(19., 0.),
@@ -592,7 +624,17 @@ impl Editor {
         if accept {
             let value = &items[self.choice].1;
             if start == 0 {
-                if value == "ai" {
+                if value == "live" {
+                    self.focus(self.caret);
+                    self.live_menu = true;
+                } else if let Some(&(_, provider, _)) =
+                    LIVE_PROVIDERS.iter().find(|(_, p, _)| p.scheme() == value)
+                {
+                    self.live_menu = false;
+                    self.dismissed = true;
+                    self.active = None;
+                    self.action = Some(Action::PickLive(i, provider));
+                } else if value == "ai" {
                     let mut block = self.doc.blocks[i].clone();
                     block.text.clear();
                     self.doc.change(i..i + 1, vec![block], self.caret);
@@ -655,8 +697,10 @@ impl Editor {
                     self.focus(Caret(i, pos));
                     return true;
                 }
-                if matches!(self.doc.blocks[prev].kind(), Kind::Image | Kind::Divider)
-                    && !b.text.is_empty()
+                if matches!(
+                    self.doc.blocks[prev].kind(),
+                    Kind::Live | Kind::Image | Kind::Divider
+                ) && !b.text.is_empty()
                 {
                     return false;
                 }
@@ -672,8 +716,10 @@ impl Editor {
                 self.focus(Caret(i, pos));
                 return true;
             }
-            if matches!(self.doc.blocks[i + 1].kind(), Kind::Image | Kind::Divider)
-                && !b.text.is_empty()
+            if matches!(
+                self.doc.blocks[i + 1].kind(),
+                Kind::Live | Kind::Image | Kind::Divider
+            ) && !b.text.is_empty()
             {
                 return false;
             }
@@ -695,7 +741,10 @@ impl Editor {
                 || (pos == 0 && key(ui, Modifiers::NONE, Key::ArrowLeft)))
         {
             let mut prev = self.previous_visible(i);
-            while matches!(self.doc.blocks[prev].kind(), Kind::Image | Kind::Divider) {
+            while matches!(
+                self.doc.blocks[prev].kind(),
+                Kind::Live | Kind::Image | Kind::Divider
+            ) {
                 if prev == range.start {
                     return false;
                 }
@@ -708,7 +757,12 @@ impl Editor {
                 || (pos == len && key(ui, Modifiers::NONE, Key::ArrowRight)))
         {
             let mut next = self.next_visible(i);
-            while next < n && matches!(self.doc.blocks[next].kind(), Kind::Image | Kind::Divider) {
+            while next < n
+                && matches!(
+                    self.doc.blocks[next].kind(),
+                    Kind::Live | Kind::Image | Kind::Divider
+                )
+            {
                 next = self.next_visible(next);
             }
             if next >= n {
@@ -911,6 +965,7 @@ impl Editor {
                 edited + &b.text[label.len()..]
             };
             self.choice = 0;
+            self.live_menu = false;
             self.dismissed = false;
             if kind != Kind::Code && b.text.contains('\n') {
                 let mut pieces = parse(&b.text.replace("\r\n", "\n"));
@@ -928,8 +983,8 @@ impl Editor {
             } else {
                 b.autocomplete();
                 let rendered = Inline::layout(b.kind(), b.label(), w);
-                let reflow =
-                    rendered.job.text != visible || matches!(b.kind(), Kind::Image | Kind::Divider);
+                let reflow = rendered.job.text != visible
+                    || matches!(b.kind(), Kind::Live | Kind::Image | Kind::Divider);
                 self.doc.edit(i, b, sel.start);
                 self.changed = true;
                 if reflow {
@@ -941,6 +996,32 @@ impl Editor {
             ctx.request_repaint();
         }
     }
+    pub fn insert_live(&mut self, i: usize, markdown: String) {
+        let original = &self.doc.blocks[i];
+        let mut block = Block::parse(&markdown);
+        block.prefix = original.indent().to_owned();
+        let mut blocks = vec![block];
+        let inserting = original.kind() != Kind::Live;
+        if inserting && i + 1 == self.doc.blocks.len() {
+            blocks.push(Block::default())
+        }
+        self.doc.change(i..i + 1, blocks, self.caret);
+        self.modified(Caret(i + usize::from(inserting), 0));
+    }
+
+    fn delete_block(&mut self, i: usize) {
+        if self.zoom.last() == Some(&i) {
+            self.zoom_out()
+        }
+        let v = if self.doc.blocks.len() == 1 {
+            vec![Block::default()]
+        } else {
+            vec![]
+        };
+        self.doc.change(i..i + 1, v, self.caret);
+        self.modified(Caret(i.min(self.doc.blocks.len() - 1), 0));
+    }
+
     fn image_block(&mut self, ui: &mut Ui, i: usize, root: &Path, path: &str) {
         let url = self.doc.blocks[i].image().unwrap();
         let texture = self.images.entry(url.into()).or_insert_with(|| {
@@ -1073,7 +1154,15 @@ impl Editor {
         }
     }
 
-    fn handle(&mut self, ui: &mut Ui, i: usize, r: Rect, mid: Pos2, link_name: &str) {
+    fn handle(
+        &mut self,
+        ui: &mut Ui,
+        i: usize,
+        r: Rect,
+        mid: Pos2,
+        link_name: &str,
+        live: &mut crate::live::Live,
+    ) {
         let over = ui.rect_contains_pointer(r.expand2(vec2(0., 2.)));
         let grip = Rect::from_center_size(mid, vec2(19., 25.));
         let res = ui
@@ -1110,26 +1199,42 @@ impl Editor {
                     return;
                 }
                 rule(ui, 8.);
-                if row(ui, "spark", "AI Generate…", "/ai", false).clicked() {
-                    self.action = Some(Action::Generate(i));
-                }
-                if let Some(table) = &self.doc.blocks[i].table {
-                    if row(ui, "copy", "Copy table", "", false)
-                        .on_hover_text("Copy cells for a spreadsheet")
-                        .clicked()
-                    {
-                        ui.ctx().copy_text(table.tsv());
+                if let Some(reference) = LiveBlockRef::parse(&self.doc.blocks[i].text)
+                    && self.doc.blocks[i].kind() == Kind::Live
+                {
+                    let label = match reference.provider {
+                        Provider::Imdb => "Change movie…",
+                        Provider::Fide => "Change player…",
+                        Provider::ChessResults => "Change result…",
+                    };
+                    if row(ui, "reload", "Reload", "", false).clicked() {
+                        live.reload(ui.ctx(), reference);
+                    }
+                    if row(ui, "image", label, "", false).clicked() {
+                        self.action = Some(Action::PickLive(i, reference.provider));
                     }
                 } else {
-                    for &(label, marker, symbol) in TYPES {
-                        let image = symbol == "image";
-                        let label = if image && self.doc.blocks[i].kind() == Kind::Image {
-                            "Replace image…"
-                        } else {
-                            label
-                        };
-                        if row(ui, symbol, label, "", false).clicked() {
-                            self.convert(i, marker, false);
+                    if row(ui, "spark", "AI Generate…", "/ai", false).clicked() {
+                        self.action = Some(Action::Generate(i));
+                    }
+                    if let Some(table) = &self.doc.blocks[i].table {
+                        if row(ui, "copy", "Copy table", "", false)
+                            .on_hover_text("Copy cells for a spreadsheet")
+                            .clicked()
+                        {
+                            ui.ctx().copy_text(table.tsv());
+                        }
+                    } else {
+                        for &(label, marker, symbol) in TYPES {
+                            let image = symbol == "image";
+                            let label = if image && self.doc.blocks[i].kind() == Kind::Image {
+                                "Replace image…"
+                            } else {
+                                label
+                            };
+                            if row(ui, symbol, label, "", false).clicked() {
+                                self.convert(i, marker, false);
+                            }
                         }
                     }
                 }
@@ -1138,7 +1243,7 @@ impl Editor {
                 if !b.text.is_empty()
                     && !matches!(
                         b.kind(),
-                        Kind::Image | Kind::Code | Kind::Divider | Kind::Table
+                        Kind::Live | Kind::Image | Kind::Code | Kind::Divider | Kind::Table
                     )
                     && row(ui, "link", "Copy block link", "", false).clicked()
                 {
@@ -1154,16 +1259,7 @@ impl Editor {
                     self.modified(Caret(i + 1, 0));
                 }
                 if row(ui, "trash", "Delete block", "", false).clicked() {
-                    if root {
-                        self.zoom_out();
-                    }
-                    let v = if self.doc.blocks.len() == 1 {
-                        vec![Block::default()]
-                    } else {
-                        vec![]
-                    };
-                    self.doc.change(i..i + 1, v, self.caret);
-                    self.modified(Caret(i.min(self.doc.blocks.len() - 1), 0));
+                    self.delete_block(i);
                 }
             });
     }
@@ -1230,7 +1326,14 @@ impl Editor {
         res.clicked()
     }
 
-    pub fn show(&mut self, ui: &mut Ui, root: &Path, path: &str, idx: &Index) -> Option<Action> {
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        root: &Path,
+        path: &str,
+        idx: &Index,
+        live: &mut crate::live::Live,
+    ) -> Option<Action> {
         let width = ui.available_width();
         let pad = ((width - 748.) / 2.).max(46.);
         let body_width = width - pad * 2.;
@@ -1337,8 +1440,11 @@ impl Editor {
                 None
             };
             if let Some(Caret(i, _)) = focus {
-                self.active = (!matches!(self.doc.blocks[i].kind(), Kind::Image | Kind::Divider))
-                    .then_some(i);
+                self.active = (!matches!(
+                    self.doc.blocks[i].kind(),
+                    Kind::Live | Kind::Image | Kind::Divider
+                ))
+                .then_some(i);
             }
             let jump = self.jump.take();
             let mut skip_until = range.start;
@@ -1443,6 +1549,20 @@ impl Editor {
                                 self.grid(ui, i, editing && focus.is_some());
                                 return;
                             }
+                            if kind == Kind::Live {
+                                use crate::live::Command;
+                                match live.card(ui, &self.doc.blocks[i].text) {
+                                    Some(Command::Change(provider)) => {
+                                        self.action = Some(Action::PickLive(i, provider))
+                                    }
+                                    Some(Command::Settings) => {
+                                        self.action = Some(Action::MovieSettings)
+                                    }
+                                    Some(Command::Delete) => self.delete_block(i),
+                                    None => (),
+                                }
+                                return;
+                            }
                             if kind == Kind::Image {
                                 self.image_block(ui, i, root, path);
                                 return;
@@ -1537,7 +1657,7 @@ impl Editor {
                         self.disclosure(ui, i, mid, end - i - 1);
                         mid.x -= 21.;
                     }
-                    self.handle(ui, i, r, mid, idx.link_name(path));
+                    self.handle(ui, i, r, mid, idx.link_name(path), live);
                 }
                 if self.doc.blocks.len() != n || self.reset_scroll {
                     ui.ctx().request_discard("Block count changed");

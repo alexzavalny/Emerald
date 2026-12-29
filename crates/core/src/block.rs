@@ -15,6 +15,7 @@ pub enum Kind {
     Code,
     Divider,
     Image,
+    Live,
     Table,
 }
 
@@ -89,7 +90,11 @@ impl Block {
         } else if self.text == "---" {
             Kind::Divider
         } else if self.image().is_some() {
-            Kind::Image
+            if crate::live_block::LiveBlockRef::parse(&self.text).is_some() {
+                Kind::Live
+            } else {
+                Kind::Image
+            }
         } else {
             Kind::Text
         }

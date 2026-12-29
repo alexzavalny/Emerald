@@ -55,6 +55,7 @@ fn button(ui: &mut Ui, r: Rect, label: &str, color: Color32) -> bool {
 
 impl App {
     pub fn shell(&mut self, ctx: &Context) {
+        self.live.poll();
         CentralPanel::default()
             .frame(Frame::new().fill(Color32::TRANSPARENT))
             .show(ctx, |ui| {
@@ -234,11 +235,26 @@ impl App {
                 );
                 let mut edit = child(ui, "note", note);
                 edit.set_clip_rect(r);
-                if let Some(a) =
-                    self.editor
-                        .show(&mut edit, &self.prefs.root, &self.prefs.current, &self.idx)
-                {
+                if let Some(a) = self.editor.show(
+                    &mut edit,
+                    &self.prefs.root,
+                    &self.prefs.current,
+                    &self.idx,
+                    &mut self.live,
+                ) {
                     match a {
+                        Action::PickLive(i, provider) => {
+                            self.picker = Some(live::Picker::new(
+                                provider,
+                                &self.prefs.current,
+                                i,
+                                &self.editor.doc.blocks[i],
+                            ));
+                            if !self.live.ready(provider) {
+                                self.ai = Some(ai::Panel::movie_settings());
+                            }
+                        }
+                        Action::MovieSettings => self.ai = Some(ai::Panel::movie_settings()),
                         Action::Generate(i) => {
                             self.ai = Some(ai::Panel::generate(
                                 &self.prefs.current,
@@ -268,8 +284,14 @@ impl App {
                 }
             });
         if let Some(panel) = &mut self.ai {
-            if panel.show(ctx, &mut self.prefs, &mut self.editor) {
+            if panel.show(ctx, &mut self.prefs, &mut self.editor, &mut self.live) {
                 self.ai = None;
+            }
+        } else if let Some(picker) = &mut self.picker {
+            if !self.live.ready(picker.provider)
+                || picker.show(ctx, &mut self.live, &self.prefs.current, &mut self.editor)
+            {
+                self.picker = None;
             }
         } else if let Some(d) = self.dialog {
             self.modal(ctx, d);
@@ -348,6 +370,7 @@ impl App {
             .auto_shrink([false, false])
             .show(&mut body, |ui| {
                 let mut navigate = None;
+                let mut reveal = None;
                 if self
                     .prefs
                     .favorites
@@ -356,11 +379,23 @@ impl App {
                 {
                     section(ui, "FAVORITES");
                     for key in &self.prefs.favorites {
-                        if self.idx.notes.contains_key(key)
-                            && row(ui, "file", title(key), "", false).clicked()
-                        {
+                        if !self.idx.notes.contains_key(key) {
+                            continue;
+                        }
+                        let res = row(ui, "file", title(key), "", false);
+                        if res.clicked() {
                             navigate = Some(key.clone());
                         }
+                        Popup::context_menu(&res)
+                            .id(ui.id().with(("favorite menu", key)))
+                            .frame(popup())
+                            .show(|ui| {
+                                ui.set_width(160.);
+                                if row(ui, "folder", "Show in Finder", "", false).clicked() {
+                                    reveal = Some(key.clone());
+                                    ui.close();
+                                }
+                            });
                     }
                     ui.add_space(14.);
                 }
@@ -536,6 +571,10 @@ impl App {
                                 action = Some((Dialog::Folder, format!("{path}/")));
                                 ui.close();
                             }
+                            if row(ui, "folder", "Show in Finder", "", false).clicked() {
+                                reveal = Some(path.clone());
+                                ui.close();
+                            }
                             for (icon, label, kind) in [
                                 ("edit", "Rename…", Dialog::Rename),
                                 ("trash", "Delete…", Dialog::Delete),
@@ -549,6 +588,9 @@ impl App {
                     if galley.right() > r.right() {
                         res.on_hover_text(name);
                     }
+                }
+                if reveal.is_some() {
+                    self.reveal(reveal);
                 }
                 if let Some((kind, path)) = action {
                     self.prompt(kind, &path);
@@ -625,7 +667,7 @@ impl App {
                     self.refresh(ui.ctx());
                 }
                 if row(ui, "vault", "Show in Finder", "", false).clicked() {
-                    self.reveal(false);
+                    self.reveal(None);
                 }
             });
         if tool(
@@ -641,10 +683,10 @@ impl App {
         }
     }
 
-    fn reveal(&mut self, note: bool) {
+    fn reveal(&mut self, path: Option<String>) {
         let mut cmd = std::process::Command::new("open");
-        if note {
-            cmd.arg("-R").arg(self.prefs.root.join(&self.prefs.current));
+        if let Some(path) = path {
+            cmd.arg("-R").arg(self.prefs.root.join(path));
         } else {
             cmd.arg(&self.prefs.root);
         }
@@ -795,7 +837,7 @@ impl App {
                         .copy_text(format!("[[{}]]", self.idx.link_name(&self.prefs.current)));
                 }
                 if row(ui, "folder", "Show in Finder", "", false).clicked() {
-                    self.reveal(true);
+                    self.reveal(Some(self.prefs.current.clone()));
                 }
                 if self.editor.source.is_none() {
                     rule(ui, 6.);

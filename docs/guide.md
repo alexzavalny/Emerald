@@ -30,6 +30,34 @@ Type **/** at the start of a block for headings, tasks, tables, images, lists, q
 
 Type `/image` and press **Enter** to choose a PNG, JPEG or WebP file. You can also choose **Image** from a paragraph’s six-dot menu to insert a picture below it. Pictures stay visible when clicked. Choose **Replace image** from the six-dot menu, or click an unavailable picture to replace it. Use **⌘ /** to edit the Markdown source. A picture in the first block becomes the cover above the title.
 
+## Live Blocks
+
+### FIDE
+
+Choose **/ → Live Blocks → FIDE** or type `/fide` and press **Enter** on Mac. Search for a player by name, numeric FIDE ID or profile link. The picker shows federation and ID to help distinguish players with similar names. No API key is required.
+
+Emerald saves a reference such as `![Magnus Carlsen](fide:1503014)`. The card links to the official FIDE profile. It shows the player’s title, federation, birth year, portrait and classical, rapid and blitz ratings when available. A dash means no rating was reported. iPhone and iPad show the name.
+
+Player searches and IDs go to [Lichess](https://lichess.org/api#tag/FIDE), which provides FIDE rating list data and available photos. Emerald caches details for 24 hours and pictures for 30 days. Choose **Reload** from the six-dot or right-click menu to download both again. Cached cards remain readable offline.
+
+### Chess results
+
+On Mac, choose **/ → Live Blocks → Chess results** or type `/chess` and press **Enter**. Search by player name to list their tournaments, newest first, or paste a player’s link from Chess-Results.
+
+Emerald saves a reference such as `![Jane Doe · Riga Open](chess-results:1234567/12)`: the tournament number, then the player’s starting number. The card shows the score, rank, performance and every round. A dash means the value is missing or the round has no result yet. Starting numbers can change before round 1, so check the name on cards added early. iPhone and iPad show the name.
+
+Results come from your own Chess-Results API. Put its address, without `/api/v1`, in `~/Library/Application Support/Emerald/chess-results.url`, then reopen Emerald. Player searches and visible tournament and player numbers go to that address. Results are cached for an hour and stay readable offline. Choose **Reload** from the six-dot or right-click menu to update them sooner.
+
+### IMDb
+
+On Mac, choose **/ → Live Blocks → IMDb** or type `/imdb` and press **Enter**. Search by title, paste an IMDb title link, or enter an ID like `tt0133093`. Use the arrow keys and **Enter** to choose a result.
+
+Set, replace or remove your [OMDb API key](https://www.omdbapi.com/apikey.aspx) in **Settings** (**⌘ ,**). Emerald saves it in a private plain-text file at `~/Library/Application Support/Emerald/omdb.key`. Searches and visible title IDs go to OMDb. Poster requests go to Amazon’s media host.
+
+Only the reference is saved in the note, for example `![The Matrix](imdb:tt0133093)`. The card is read-only. Right-click it to reload, change the movie, copy the link or Markdown, or delete it. Click **IMDb ↗** to open the title. iPhone and iPad show the title in reading mode.
+
+Movie details are cached for seven days and posters for 30 days. Choose **Reload** from the six-dot or right-click menu to download both again. Older details stay visible while Emerald refreshes them or when you’re offline. Reloading a card leaves the note and its undo history untouched.
+
 ## Queries and properties
 
 Hover over the note title and click **+ Property**. Enter a name and optional value, then press **Enter** to add it or **Esc** to cancel. Edit values below the title. Simple YAML fields are stored in the note itself. Enter a number, `true`, `false`, a JSON array of strings or plain text. Use **⌘ /** for nested YAML and multiline values.

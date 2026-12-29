@@ -5,6 +5,7 @@ mod editor;
 mod glass;
 mod graph;
 mod inline;
+mod live;
 mod properties;
 mod queries;
 mod shell;
@@ -128,6 +129,8 @@ struct App {
     active_query: Option<queries::Query>,
     graph: bool,
     graph_view: graph::Graph,
+    live: live::Live,
+    picker: Option<live::Picker>,
     ai: Option<ai::Panel>,
     dialog: Option<Dialog>,
     target: String,
@@ -194,6 +197,8 @@ impl App {
             active_query: None,
             graph: false,
             graph_view: graph::Graph::default(),
+            live: live::Live::new(),
+            picker: None,
             ai: None,
             dialog: None,
             target: String::new(),
@@ -786,7 +791,7 @@ impl App {
     }
 
     fn shortcuts(&mut self, ctx: &Context) {
-        if self.dialog.is_some() || self.ai.is_some() {
+        if self.dialog.is_some() || self.ai.is_some() || self.picker.is_some() {
             return;
         }
         let cmd = |k| ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, k));
@@ -863,6 +868,14 @@ impl eframe::App for App {
         self.was_focused = focused;
         self.shortcuts(ctx);
         self.shell(ctx);
+        // Hidden in the window itself, but macOS shows it in Mission Control and the Window menu.
+        let name = match self.prefs.current.as_str() {
+            "" => "Emerald",
+            path => title(path),
+        };
+        if ctx.input(|i| i.viewport().title.as_deref() != Some(name)) {
+            ctx.send_viewport_cmd(ViewportCommand::Title(name.to_owned()));
+        }
         if std::mem::take(&mut self.editor.changed) {
             self.dirty = Some(Instant::now());
             self.failed = false;

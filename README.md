@@ -79,6 +79,8 @@ Each note is a UTF-8 `.md` file. Its filename is the title, properties live in Y
 
 Search, backlinks, and the graph use a local in-memory index. **[AI Generate](docs/guide.md#ai-generate)** is optional. When you generate text, Emerald sends your prompt and the current block’s text to OpenAI using your own API key, stored in macOS Keychain. API charges apply.
 
+[Live Blocks](docs/guide.md#live-blocks) store a Markdown reference in the note. Type `/fide` to look up chess players through Lichess without an API key, or `/chess` for a player’s tournament results from your own API. On Mac, Emerald uses OMDb for searches and movie details. The OMDb key and cached data stay outside the vault.
+
 ## Command line
 
 The `emerald` command works with the last folder opened on Mac, even when the app is closed. Put `~/.local/bin` on your `PATH`, then try these commands in the sample folder.
