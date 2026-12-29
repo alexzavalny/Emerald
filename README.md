@@ -1,144 +1,129 @@
-# Emerald
+<p align="center">
+  <img src="assets/Alpine.png" width="100%" alt="Moonlight over an alpine lake, from Emerald’s welcome note">
+</p>
 
-A native Rust block editor for local Markdown folders on macOS. Launch `/Applications/Emerald.app`. First launch creates a small example vault in `~/Documents/Emerald` if that folder does not already exist. Use **⌘ O** to open your own folder in place.
+<h1 align="center">Emerald</h1>
 
-## Tabs
+<p align="center">
+  <strong>A block editor for local Markdown folders on Mac, iPhone, and iPad.</strong><br>
+  Zoom into a single paragraph, follow links across notes, or open the same files in your favorite editor.
+</p>
 
-Opening a note adds a tab or switches to its existing tab. Use **+** or **⌘ K** to find a note, or **⌘ N** to create one. Hover over a tab to see its path. When the strip fills up, the down arrow lists all open tabs.
+<p align="center">
+  <a href="#get-started">Get started</a> &nbsp;·&nbsp;
+  <a href="docs/guide.md">User guide</a> &nbsp;·&nbsp;
+  <a href="docs/guide.md#shortcuts">Shortcuts</a> &nbsp;·&nbsp;
+  <a href="#command-line">CLI</a> &nbsp;·&nbsp;
+  <a href="#development">Development</a>
+</p>
 
-Click **×**, middle-click a tab, or press **⌘ W** to close it. The file stays in your folder. Emerald saves before leaving a note and keeps the tab open if saving fails. Each open note keeps its own undo history, zoom and source view while its file stays unchanged.
+## Inside Emerald
 
-## Search
+<table>
+<tr>
+<td width="50%" valign="top">
 
-Press **⌘ K** and type the words you remember. For example, `weekend riga`, `riga weekend` and `weeknd` all find “Weekend in Riga”. Literal matches come first. Emerald then checks for all your words in any order across the note’s path and text, allowing gaps and small typos. Press **Enter** to open the result and reveal a matching block.
+**Write in blocks**
 
-Words of 4–7 letters allow one typo. Words of 8–32 letters allow two. Swapping adjacent letters counts as one typo. Shorter or longer terms, numbers, #tags and Markdown punctuation keep literal matching. Search runs locally.
+Type <kbd>/</kbd> for a task, image, table, or code block. Drag a paragraph into place. On Mac, press <kbd>⌘ /</kbd> to see the Markdown underneath.
 
-## Writing
+**Focus on one section**
 
-Click a paragraph to edit it. Press **Enter** to split a block, or **Backspace** at its start to remove formatting and then merge. Hover in the left margin to see the six-dot handle. Drag the handle to reorder blocks, or click it to change type, duplicate, delete, or copy a block link.
+Zoom into a heading to work on just that section, or into a list item to see its subtasks. On Mac, use the breadcrumbs to step back out.
 
-Choose **Zoom in** from any block’s six-dot menu to make it the editable root. A heading includes everything up to the next heading of the same or higher rank. Other blocks include their indented descendants. Press **Enter** at the end of a text root to add content underneath it. Use the breadcrumbs to return to an earlier view or the full note. Markdown source always opens the full note.
+</td>
+<td width="50%">
 
-Click the **chevron** beside a heading or a block with indented children to collapse or expand it. A green right arrow marks a collapsed branch. Nested folds stay in place when you reopen the parent. Use **… → Collapse all** or **Expand all** for the current view. Arrow keys skip hidden blocks, and following a link, search result or outline entry reveals its target. Moving a collapsed block moves its children with it.
+[![Editing the Old Town stop in a weekend itinerary in Emerald](docs/tables/04-editing.png)](docs/guide.md#tables)
 
-Emerald remembers open tabs and folded sections in preferences for the last vault on normal launch. Folding leaves the Markdown unchanged. Opening an explicit path from the command line starts a separate temporary session.
+</td>
+</tr>
+</table>
 
-Type **/** at the start of a block for headings, tasks, tables, images, lists, quotes, code, and dividers. Type **[[** for note suggestions. Links support `[[Note]]`, `[[Note|label]]`, `[[Note#Heading]]`, and `[[Note#^id]]`. Copying a block link adds a visible Markdown anchor to the source file. Click an inactive link to open its target. Click a hashtag to search for it.
+| When you want to… | Try this on Mac |
+| :--- | :--- |
+| Find a half-remembered note | Press **⌘ K**. Even `weeknd` finds “Weekend in Riga”. |
+| Connect two ideas | Type `[[` to link a note, heading, or block. Follow backlinks or press **⌘ G** to explore the graph. |
+| Track projects across notes | Add a `status` property, then [save a query](docs/guide.md#queries-and-properties) to filter and edit projects in one table. |
+| Keep a daily log | Press **⌘ T** to open today’s note in `Journal/`. |
 
-Type `/image` and press **Enter** to choose a PNG, JPEG or WebP file. You can also choose **Image** from a paragraph’s six-dot menu to insert a picture below it. Pictures stay visible when clicked. Choose **Replace image** from the six-dot menu, or click an unavailable picture to replace it. Use **⌘ /** to edit the Markdown source. A picture in the first block becomes the cover above the title.
+## Get started
 
-## Queries and properties
+### macOS
 
-Hover over the note title and click **+ Property**. Enter a name and optional value, then press **Enter** to add it or **Esc** to cancel. Edit values below the title. Simple YAML fields are stored in the note itself. Enter a number, `true`, `false`, a JSON array of strings or plain text. Use **⌘ /** for nested YAML and multiline values.
+Build from source on a Mac with Xcode Command Line Tools and [Rust via rustup](https://rustup.rs/). Use the native Rust toolchain for your Mac.
 
-Click **+** beside **Queries** in the sidebar to save a table of notes. Choose a folder including subfolders, filter by name, one property, or **Any property** (matches property names and values), and click a header to change the sort order. **+ Filter** adds another filter; notes must match all of them. **Columns** shows existing properties and lets you add a new column. Click a value to edit it, then press **Enter** to save or **Escape** to cancel. Click a note name to open it. **+ New note** creates a Markdown file in the selected folder.
+```sh
+git clone https://github.com/alexzavalny/Emerald.git
+cd Emerald
+sh scripts/bundle-macos.sh
+open /Applications/Emerald.app
+```
 
-Each `.query` file contains JSON view settings. Right-click a query to rename it or move it to the trash. Removing a query leaves all its notes intact.
+The script installs or updates `/Applications/Emerald.app` and sets up the [command line](#command-line). The local build is signed but unnotarized.
 
-## Tables
+On first launch, Emerald creates a sample folder at `~/Documents/Emerald` if it doesn’t already exist. Search for **Weekend hike**, zoom into **Checklist**, then follow the **Field notes** link in the full note.
 
-Click **Table** on an empty line or type `/table` and press **Enter**. The first header cell is ready for typing. Choose **Table** from a paragraph’s six-dot menu to insert a grid below it.
+> [!IMPORTANT]
+> **⌘ O** opens your own folder in place. Emerald autosaves directly to its Markdown files. See [conflicts, trash, and recovery](docs/guide.md#local-files-and-recovery).
 
-- Click any cell to edit it. **Tab** moves across, **Enter** moves down, and **Shift** reverses either direction. Moving past the end adds a row.
-- Click **+ Row** or **+ Column** to grow the grid. Use a cell’s arrow or right-click to insert or delete a row or column, or change column alignment.
-- Paste tab-separated spreadsheet cells into an empty line to create a table, or paste into a cell to fill from there. Use **Copy table** in the six-dot menu to copy cells back to a spreadsheet.
-- Click **Exit table** or press **⌘ Enter** to continue writing below. Use **⌘ Z** to undo a change.
+### iPhone and iPad
 
-Tables are saved as Markdown with a header row. You can type a vertical bar directly in a cell. Emerald escapes it in the file. Existing tables keep their original spacing until you edit them.
+[Build with Xcode](#build-for-ios) for iOS 17 or later. Start in **Files → On My iPhone → Emerald**, or select **Choose vault folder…** to open an existing folder in iCloud Drive. Emerald has no sync service of its own.
 
-## AI Generate
+On mobile you can edit blocks, follow backlinks, and browse saved queries. Creating queries, graph view, folding, persistent tabs, and AI generation are Mac features. [Read the mobile guide →](docs/guide.md#iphone-and-ipad)
 
-Open **Settings** with **⌘ ,** or from the **…** menu. Set **Appearance** to System, Light or Dark. Turn **Glass sidebar** off for a solid left panel. Save, replace, or remove your OpenAI API key in macOS Keychain. Emerald reads the key only when you generate text. API usage is billed separately.
+## What lives on disk
 
-Type **/ai** and press **Enter** on a new line, or choose **AI Generate** from a block’s six-dot menu. Enter a prompt or choose a suggestion. Generate sends the prompt and the current block’s text to GPT-5.4 mini with `store: false`. Descendants and the rest of the vault stay local. Review the preview, regenerate, or insert Markdown as one undoable edit. Closing a running request discards its result and may still incur charges.
+Each note is a UTF-8 `.md` file. Its filename is the title, properties live in YAML front matter, and imported images use relative links to a nearby `Assets/` folder. A saved `.query` file holds the view settings. Deleting it leaves the notes intact.
+
+Search, backlinks, and the graph use a local in-memory index. **[AI Generate](docs/guide.md#ai-generate)** is optional. When you generate text, Emerald sends your prompt and the current block’s text to OpenAI using your own API key, stored in macOS Keychain. API charges apply.
 
 ## Command line
 
-`emerald` lets scripts and coding agents work with the vault last opened in the app. The build script installs it at `~/.local/bin/emerald`. It works whether or not Emerald is running.
+The `emerald` command works with the last folder opened on Mac, even when the app is closed. Put `~/.local/bin` on your `PATH`, then try these commands in the sample folder.
 
 ```sh
-emerald search weekend riga
+emerald search weekend
 emerald read "Weekend hike"
-emerald create "Projects/New idea" "First line"
-git log -5 --oneline | emerald append "Work log" -
 emerald edit "Weekend hike" "- [ ] Charge the camera" "- [x] Charge the camera"
-emerald set "Weekend hike" status Done
+emerald set "Weekend hike" status Ready
 ```
 
-Run `emerald --help` for every command. Use `--vault DIR` before the command for another folder. Results go to standard output. Errors go to standard error with exit status 1. Writes never overwrite a change made in the meantime. The app shows them when it regains focus or after **⌘ R**.
-
-## Shortcuts
-
-| Keys | Action |
-| --- | --- |
-| ⌘ N / ⇧ ⌘ N | Create note / folder. A name like `Work/Plan` creates a nested note. Right-click a folder and choose **New subfolder…** to create one inside it. |
-| ⌘ K | Search titles, paths, note text, and tags |
-| ⌘ W | Close the current tab or graph view |
-| Control Tab / Shift Control Tab | Next / previous tab |
-| ⌘ 1–9 | Select a tab by position |
-| ⌥ ⌘ F | Collapse or expand the current block |
-| ⌘ T | Open or create today's note in `Journal` |
-| ⌘ G | Toggle the graph. Click a node to open it. Scroll to zoom, drag to pan. |
-| ⌘ [ / ⌘ ] | Back / forward |
-| ⌘ D | Toggle favorite |
-| ⌘ / | Switch between blocks and Markdown source |
-| ⌘ B / ⌘ I | Bold / italic |
-| ⌥ ⌘ → / ⌥ ⌘ ← | Zoom into the current block / return one level |
-| Tab / ⇧ Tab | Indent / outdent |
-| ⇧ ⌘ ↑ / ⇧ ⌘ ↓ | Move block |
-| ⌘ Enter | Continue below a code block or table |
-| ⌘ Z / ⇧ ⌘ Z | Undo / redo |
-| ⌘ S / ⌘ R | Save now / rescan files |
-
-Click the title to rename or move a note. The **…** menu also offers a copy, Finder, and trash. Moving or renaming leaves links in other files untouched. Update those links manually.
-
-## Local files and recovery
-
-- Each note is UTF-8 Markdown. Each line is a block, except for grouped triple-backtick code fences and Markdown tables. Blank lines are preserved. The filename provides the title. Source mode is available for whole-note edits and Markdown syntax outside the rendered subset.
-- Emerald copies imported pictures to an `Assets` folder next to the note and writes relative Markdown links. Removing or replacing a block leaves the image file intact for other notes. When moving a note between folders, move the related assets or update its links.
-- The in-memory index powers search, wiki backlinks, and graphs. Hidden entries and symbolic links are skipped. The app rescans on focus or **⌘ R**. Preferences for the last vault live in `~/Library/Application Support/Emerald/prefs.json`.
-- After about 330 ms of inactivity, edits are saved through a temporary file in the same folder. If the file changed on disk, choose **Save copy** to keep both versions or **Reload** to discard local edits. On a forced app exit that reaches the exit handler with an unsaved conflict, check the app support folder for a recovered copy.
-- Deleted notes move to the vault’s hidden `.trash` folder. In Finder press **⇧ ⌘ .** to show hidden files, then move the note back. Renaming and trashing require a filesystem supporting hard links.
-- This MVP has no sync service, plugin runtime, or database. Opening an existing folder edits its files directly.
-
-## iPhone and iPad
-
-Browse **Files**, **Recent** or **Favorites** and search the whole vault from any folder. Swipe right to favorite a note, or long-press a file or folder to rename, move or trash it. Use a vault-relative path to move an item. The calendar opens today's note in `Journal`. Favorites and recent notes are local to each device and vault. Open **Queries** to browse saved Mac queries. Tapping a column temporarily changes the sort order.
-
-Tap to write. Swipe the keyboard toolbar sideways for links, photos, tables, indentation, block movement, focus and undo. Type `/h1`, `/h2`, `/h3`, `/task`, `/bullet`, `/number`, `/quote`, `/divider`, `/code` or `/table` on its own line and press Return. Tap a table to edit its grid or a photo to preview it. **Focus block** isolates a heading and its section or an item and its indented children. **Full note** returns to the entire document. Changing focus resets undo history.
-
-Use the overlapping squares to switch notes. The note menu offers the outline, backlinks, simple YAML properties, Markdown source and sharing. Creating queries, the global graph, folding, persistent tabs and AI generation remain Mac features.
-
-Notes live in the app's own folder, visible in Files under **On My iPhone → Emerald**. To use an existing vault, such as one in iCloud Drive, open the menu and pick **Choose vault folder…**. Edits are saved after a short pause and when you leave the note or the app. If the note was changed elsewhere in the meantime, your version is saved next to it as `Name (conflict).md`.
-
-## Project layout
-
-| Folder | Contents |
-| --- | --- |
-| `crates/core` | Vault files, properties, links and search. No interface code |
-| `apps/macos` | The Mac app and the `emerald` command |
-| `apps/ios` | The SwiftUI app. `bridge` exposes the core to Swift through UniFFI |
-| `assets` | Icons and starter notes |
-| `scripts` | Build scripts |
+Use `emerald --vault DIR` before a command to target another folder. Run `emerald --help` for all commands, or see [how to pipe output into a note](docs/guide.md#command-line).
 
 ## Development
 
-Use a native Rust toolchain for the Mac. On this Apple Silicon machine the system default Rust toolchain targets Intel, so select the installed arm64 toolchain when building.
+Emerald shares a Rust core between the Mac editor, the CLI, and a SwiftUI app for iPhone and iPad.
+
+| Path | Responsibility |
+| --- | --- |
+| [crates/core](crates/core) | Markdown, vault files, properties, links, and search |
+| [apps/macos](apps/macos) | Mac editor and CLI |
+| [apps/ios](apps/ios) | SwiftUI views and the UniFFI bridge to Rust |
+| [assets](assets) | Artwork and starter notes |
+| [scripts](scripts) | Build and installation scripts |
+
+<details>
+<summary><strong>Run and test on macOS</strong></summary>
+
+On Apple Silicon, if Rust defaults to Intel, select the native toolchain with `export RUSTUP_TOOLCHAIN=stable-aarch64-apple-darwin`.
 
 ```sh
-export RUSTUP_TOOLCHAIN=stable-aarch64-apple-darwin
 cargo run --locked --release
 cargo run --locked --release -- /path/to/vault
 cargo test --locked --release --workspace
 cargo test --locked --release large_vault -- --ignored --nocapture
 cargo clippy --locked --workspace --all-targets --release -- -D warnings
-sh scripts/bundle-macos.sh
 ```
 
-The optional path may also point to a Markdown file. Explicit paths leave the normal vault preference alone. Use `sh scripts/bundle-macos.sh` for every app build. It creates `dist/Emerald.app`, signs it with your Apple Development or Developer ID certificate (ad hoc if there is none, in which case Keychain asks for access again after each build), installs it in `/Applications`, and verifies the installed signature. Restart Emerald to load the new build. Plain Cargo commands only build the Rust binary. The build is for local use and has not been notarized.
+An explicit folder or Markdown file starts a temporary session and leaves the normal vault preference alone. Cargo builds the binary only. For every app build, run `sh scripts/bundle-macos.sh` and restart the installed copy. The script verifies the installed signature. If no Apple Development or Developer ID certificate is available, it signs ad hoc and Keychain may ask for access after each build.
 
-For iOS you need Xcode, [XcodeGen](https://github.com/yonaskolb/XcodeGen) and the Rust targets. The Xcode project is generated from `apps/ios/project.yml`, so change that file rather than the project.
+</details>
+
+### Build for iOS
+
+On Apple Silicon, install Xcode, [XcodeGen](https://github.com/yonaskolb/XcodeGen), and the native stable Rust toolchain. From the repository root, run
 
 ```sh
 rustup target add aarch64-apple-ios aarch64-apple-ios-sim --toolchain stable-aarch64-apple-darwin
@@ -146,4 +131,6 @@ sh scripts/build-ios.sh
 open apps/ios/Emerald.xcodeproj
 ```
 
-The script generates the project and checks that it compiles for a device. To run it on your iPhone, choose your team under **Signing & Capabilities** in Xcode, select the phone and press **⌘ R**. Pressing **⌘ U** runs the interface test. Xcode rebuilds the Rust code on each build.
+The script generates the project and checks that the app and tests compile for a device. Choose your team under **Signing & Capabilities**, select your device, then press **⌘ R** to run or **⌘ U** to test.
+
+Edit [project.yml](apps/ios/project.yml) for project changes. Xcode rebuilds the Rust code on each build.
