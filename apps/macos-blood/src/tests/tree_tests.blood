@@ -1,0 +1,201 @@
+/// The file tree and pictures.
+namespace emerald
+
+fn Bench.menu(mut b: Bench, down: f32) needs { Mac, std.sys.Fs, std.sys.Clock } {
+    b.press(92.0, 341.0, .Right)
+    b.click(142.0, 341.0 + down)
+}
+
+/// A green picture of 300 by 200 pixels.
+fn png() -> Vec<u8> { b"\x89\x50\x4e\x47\x0d\x0a\x1a\x0a\x00\x00\x00\x0d\x49\x48\x44\x52\x00\x00\x01\x2c\x00\x00\x00\xc8\x08\x02\x00\x00\x00\xdd\xbd\x4b\x02\x00\x00\x01\xb1\x49\x44\x41\x54\x78\xda\xed\xd3\x41\x0d\x00\x00\x08\xc4\xb0\x93\x82\x34\xa4\x20\x1d\x19\x3c\x68\x52\x05\x4b\x96\x9a\x06\x0e\x45\x02\x30\x21\x98\x10\x30\x21\x98\x10\x30\x21\x98\x10\x30\x21\x98\x10\x30\x21\x98\x10\x30\x21\x98\x10\x30\x21\x98\x10\x30\x21\x98\x10\x30\x21\x98\x10\x30\x21\x98\x10\x30\x21\x98\x10\x30\x21\x98\x10\x30\x21\x98\x10\x30\x21\x98\x10\x30\x21\x98\x10\x30\x21\x98\x10\x30\x21\x98\x10\x30\x21\x98\x10\x30\x21\x98\x10\x30\x21\x98\x10\x30\x21\x98\x10\x30\x21\x98\x10\x30\x21\x98\x10\x30\x21\x98\x10\x30\x21\x98\x10\x30\x21\x98\x10\x30\x21\x98\x10\x30\x21\x98\x10\x30\x21\x98\x10\x30\x21\x98\x10\x30\x21\x98\x10\x30\x21\x98\x10\x4c\xa8\x02\x98\x10\x4c\x08\x98\x10\x4c\x08\x98\x10\x4c\x08\x98\x10\x4c\x08\x98\x10\x4c\x08\x98\x10\x4c\x08\x98\x10\x4c\x08\x98\x10\x4c\x08\x98\x10\x4c\x08\x98\x10\x4c\x08\x98\x10\x4c\x08\x98\x10\x4c\x08\x98\x10\x4c\x08\x98\x10\x4c\x08\x98\x10\x4c\x08\x98\x10\x4c\x08\x98\x10\x4c\x08\x98\x10\x4c\x08\x98\x10\x4c\x08\x98\x10\x4c\x08\x98\x10\x4c\x08\x98\x10\x4c\x08\x98\x10\x4c\x08\x98\x10\x4c\x08\x98\x10\x4c\x08\x98\x10\x4c\x08\x98\x10\x4c\x08\x98\x10\x4c\x08\x98\x10\x4c\x08\x98\x10\x4c\x08\x98\x10\x4c\x08\x98\x10\x4c\x08\x26\x54\x01\x4c\x08\x26\x04\x4c\x08\x26\x04\x4c\x08\x26\x04\x4c\x08\x26\x04\x4c\x08\x26\x04\x4c\x08\x26\x04\x4c\x08\x26\x04\x4c\x08\x26\x04\x4c\x08\x26\x04\x4c\x08\x26\x04\x4c\x08\x26\x04\x4c\x08\x26\x04\x4c\x08\x26\x04\x4c\x08\x26\x04\x4c\x08\x26\x04\x4c\x08\x26\x04\x4c\x08\x26\x04\x4c\x08\x26\x04\x4c\x08\x26\x04\x4c\x08\x26\x04\x4c\x08\x26\x04\x4c\x08\x26\x04\x4c\x08\x26\x04\x4c\x08\x26\x04\x4c\x08\x26\x04\x4c\x08\x26\x04\x4c\x08\x26\x04\x4c\x08\x26\x04\x4c\x08\x26\x04\x4c\x08\x26\x04\x4c\x08\x26\x04\x4c\x08\x26\x04\x13\x02\x26\x04\x13\x02\x26\x84\x9f\x16\x17\x1a\x6d\xb7\x2a\x7b\xd3\x21\x00\x00\x00\x00\x49\x45\x4e\x44\xae\x42\x60\x82".to_vec() }
+
+fn Bench.shown(b: Bench) -> str { if b.s.app.active_image is .Some(open) { open.0.clone() } else { "" } }
+
+test "the tree menu works on a note that is not open" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Mac } {
+        put("A.md", "Alpha")?
+        put("B.md", "Beta")?
+        let t = bench()
+        t.menu(55.0)
+        assert t.s.app.dialog == .Some(.Rename)
+        assert t.s.app.query == "B"
+        t.text("C")
+        t.key(.Enter)
+        assert saved("C.md") == "Beta"
+        t.menu(88.0)
+        assert t.s.app.dialog == .Some(.Delete)
+        assert t.s.app.target == "C.md"
+        t.key(.Escape)
+        assert is_file("C.md")
+        t.menu(88.0)
+        t.key(.Enter)
+        assert !is_file("C.md")
+        assert t.s.app.prefs.current == "A.md"
+        assert t.md() == "Alpha"
+    }
+}
+
+test "folder actions keep the tabs of other notes" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Mac } {
+        for path in ["A.md", "Work/B.md", "Work/Sub/C.md", "Working/D.md"] { put(path, "text")? }
+        let t = bench()
+        let _ = t.s.app.open("Work/B.md", true)
+        let _ = t.s.app.open("Work/Sub/C.md", true)
+        t.s.app.favorite()
+        assert !t.submit(.Rename, "Work", .Some("Working"))
+        assert t.submit(.Rename, "Work", .Some("New"))
+        assert t.s.app.prefs.current == "New/Sub/C.md"
+        assert t.s.app.parked_at("New/B.md").is_some()
+        assert t.s.app.prefs.favorites.contains("New/Sub/C.md")
+        assert t.submit(.Delete, "New")
+        assert t.s.app.prefs.tabs == ["A.md"]
+        assert t.s.app.prefs.current == "A.md"
+        assert t.s.app.idx.has("Working/D.md")
+        assert t.s.app.prefs.favorites.is_empty()
+        let trash = std.sys.Fs.list("/v/.trash")?
+        assert is_file(".trash/${trash[0].name}/Sub/C.md")
+    }
+}
+
+test "drag files and folders in the tree" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Mac } {
+        for path in ["A.md", "Work/B.md", "Work/Sub/C.md"] { put(path, path)? }
+        put("Home.md", "[[/A]]")?
+        let t = bench()
+        let _ = t.s.app.open("A.md", true)
+        // Unsaved text travels with the open note.
+        t.s.app.editor.source = .Some("Draft")
+        t.s.app.editor.changed = true
+        t.drag(t.row("A.md"), t.row("Work"))
+        assert t.s.app.prefs.current == "Work/A.md"
+        assert saved("Work/A.md") == "Draft"
+        assert !is_file("A.md")
+        assert saved("Home.md") == "[[Work/A]]"
+        // The open note shows its updated links and saves without a conflict.
+        let _ = t.s.app.open("Home.md", true)
+        assert t.submit(.Rename, "Work/A.md", .Some("Work/Z"))
+        assert t.md() == "[[Work/Z]]"
+        t.s.app.editor.source = .Some("[[Work/Z]]!")
+        t.s.app.editor.changed = true
+        assert t.s.app.save()
+        assert t.s.app.idx.backlinks("Work/Z.md").len() == 1
+        // A folder cannot go inside itself.
+        t.drag(t.row("Work"), t.row("Work/Sub/C.md"))
+        assert is_file("Work/Sub/C.md")
+        // Dropping on a note uses its folder. Empty space is the vault itself.
+        t.drag(t.row("Work/B.md"), t.row("Work/Sub/C.md"))
+        assert is_file("Work/Sub/B.md")
+        t.drag(t.row("Work/Sub"), (92.0, 600.0))
+        assert is_file("Sub/B.md") && is_file("Sub/C.md")
+        // An existing note is never replaced.
+        put("Work/C.md", "other")?
+        t.drag(t.row("Sub/C.md"), t.row("Work"))
+        assert is_file("Sub/C.md")
+        assert saved("Work/C.md") == "other"
+        assert t.s.app.error.starts_with("Couldn’t move Sub/C.md.")
+    }
+}
+
+test "folder prompts ask only for a name and show the folder" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Mac } {
+        put("Work/A.md", "text")?
+        let t = bench()
+        t.s.app.prefs.collapsed = ["Work"]
+        t.s.app.prompt(.Folder, "Work/")
+        t.run()
+        t.text("Plans")
+        assert t.s.app.query == "Plans"
+        assert t.s.app.submit()
+        assert is_dir("/v/Work/Plans")
+        assert t.s.app.prefs.collapsed.is_empty()
+        t.s.app.prompt(.New, "Work/Plans/")
+        t.run()
+        assert !t.s.app.submit() // A name is required.
+        t.text("Trip")
+        assert t.s.app.query == "Trip"
+        assert t.s.app.submit()
+        assert t.s.app.prefs.current == "Work/Plans/Trip.md"
+    }
+}
+
+test "pictures open from the tree and keep their links" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Mac } {
+        put("A.md", "![a](Assets/Lake.png)")?
+        put("Assets/Bad.JPG", "not a photo")?
+        put("Assets/skip.pdf", "")?
+        std.sys.Fs.write("/v/Assets/Lake.png", png())?
+        let t = bench()
+        assert [r.0.clone() for r in t.s.app.tree] == ["Assets", "Assets/Bad.JPG", "Assets/Lake.png", "A.md"]
+        t.click(92.0, 341.0)
+        assert t.shown() == ""
+        assert t.s.app.error.starts_with("Cannot open Assets/Bad.JPG.")
+        t.s.app.error = ""
+        t.click(92.0, 374.0)
+        assert t.shown() == "Assets/Lake.png"
+        // Renaming keeps the extension, the open picture and the link in the note.
+        t.s.app.prompt(.Rename, "Assets/Lake.png")
+        assert t.s.app.query == "Assets/Lake"
+        assert t.submit(.Rename, "Assets/Lake.png", .Some("Photos/Sea"))
+        assert t.shown() == "Photos/Sea.png"
+        assert t.s.app.idx.folders.contains("Photos")
+        assert t.md() == "![a](Photos/Sea.png)"
+        // Closing the picture leaves the tab of the note open.
+        t.cmd('w')
+        assert t.shown() == ""
+        assert t.s.app.prefs.tabs == ["A.md"]
+        t.s.app.open_image("Photos/Sea.png")
+        assert t.submit(.Delete, "Photos/Sea.png")
+        assert t.shown() == ""
+        assert !is_file("Photos/Sea.png")
+        assert t.s.app.idx.images.contains("Assets/Bad.JPG")
+    }
+}
+
+test "import a picture and open the note again" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Mac } {
+        put("Journal/A.md", "Keep this paragraph")?
+        put("Journal/Assets/Lake view.png", "earlier photo")?
+        std.sys.Fs.write("/Lake view.png", b"invalid")?
+        let t = bench()
+        assert (try t.s.app.editor.insert_image("/v", "Journal/A.md", .Some((1, 1)), "/Lake view.png")).is_err()
+        assert t.md() == "Keep this paragraph"
+        std.sys.Fs.write("/Lake view.png", png())?
+        let _ = t.s.app.editor.insert_image("/v", "Journal/A.md", .Some((1, 1)), "/Lake view.png")?
+        let expected = "Keep this paragraph\n![Lake view](Assets/Lake%20view-2.png)"
+        assert t.md() == expected
+        assert saved("Journal/Assets/Lake view.png") == "earlier photo"
+        assert std.sys.Fs.read("/v/Journal/Assets/Lake view-2.png")?.len() == png().len()
+        t.s.app.editor.undo(false)
+        assert t.md() == "Keep this paragraph"
+        t.s.app.editor.undo(true)
+        assert t.s.app.save()
+        let t = bench()
+        assert t.md() == expected
+        assert t.kind(1) is .Image
+        t.click(400.0, 206.0)
+        assert t.s.gui.focus == 0
+        assert t.md() == expected
+        assert t.s.app.pictures.ready.len() == 1
+    }
+}
+
+test "the cover is a property above the title" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Mac } {
+        let source = "---\nmood: calm\n---\n![a](Gone.png)\nText"
+        put("A.md", source)?
+        std.sys.Fs.write("/Lake view.png", png())?
+        let t = bench()
+        assert t.s.app.editor.insert_image("/v", "A.md", .None, "/Lake view.png")? == "Assets/Lake view.png"
+        assert t.s.app.save()
+        let text = saved("A.md")
+        assert text == source.replace("calm\n", "calm\ncover: \"Assets/Lake view.png\"\n")
+        let t = bench()
+        assert t.md() == text
+        // Pointing at the cover shows its buttons. The right one removes it.
+        t.click(956.0, 105.0)
+        assert t.md() == source
+        // Without a cover, a first picture stays below the title.
+        t.click(956.0, 105.0)
+        assert t.md() == source
+    }
+}

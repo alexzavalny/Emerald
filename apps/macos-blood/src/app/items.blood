@@ -1,0 +1,225 @@
+/// Creates, renames, moves and deletes notes, queries, images and folders.
+namespace emerald
+
+/// Opens a dialog. `initial` is a path or the text to start with.
+fn App.prompt(mut a: App, kind: Dialog, initial: str) {
+    a.dialog = .Some(kind)
+    a.first = true
+    a.choice = 0
+    a.target = if (kind == .Rename || kind == .Delete) && !initial.is_empty() {
+        initial.clone()
+    } else if kind == .New || kind == .Folder {
+        emerald.core.folder(initial).to_owned()
+    } else {
+        a.prefs.current.clone()
+    }
+    a.target_dir = emerald.core.contains_path(a.idx.folders, a.target)
+    let base = if emerald.core.cut_last(a.target, ".") is .Some(parts) { parts.0.to_owned() } else { "" }
+    a.query = match kind {
+        .Rename => if a.target_dir { emerald.core.file_name(a.target).to_owned() } else { base }
+        .Copy => "${base} copy"
+        .New | .Folder => emerald.core.file_name(initial).to_owned()
+        .Search | .Query | .Delete | .Reload | .Help | .About => initial.clone()
+    }
+    if !a.failed { a.error = "" }
+    if kind == .Search { a.results = a.idx.search(a.query) }
+}
+
+/// The path for a file that keeps its extension when renamed, such as `.query` or `.png`.
+fn file_path(name: str, ext: str) -> str fails { emerald.core.Fail } {
+    let plain = name.trim()
+    let stem = if emerald.core.before(plain, ext) is .Some(s) { s.to_owned() } else { plain }
+    let note = emerald.core.note_path(stem)?
+    "${note[..note.len() - 3]}${ext}"
+}
+
+/// Does what the open dialog asks. Returns whether the dialog can close.
+fn App.submit(mut a: App) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let kind = a.dialog ?? return true
+    if kind == .Help || kind == .About { return true }
+    if kind != .Copy && kind != .Reload && !a.save() { return false }
+    if kind == .Search && a.choice < a.results.len() { return a.open_hit() }
+    if kind == .Reload { return a.reload_note() }
+    try {
+        a.carry_out(kind)?
+        true
+    } catch {
+        emerald.core.Fail { message, .. } => {
+            a.error = message
+            false
+        }
+    }
+}
+
+fn App.open_hit(mut a: App) -> bool needs { std.sys.Fs } {
+    let path = a.results[a.choice].path.clone()
+    if !a.open(path, true) { return false }
+    // The note may have changed since the search dialog opened.
+    let line = emerald.core.SearchText.new(path, a.editor.markdown()).matching_line(a.query)
+    if line is .Some(n) {
+        if a.editor.source.is_some() { a.editor.toggle_source() }
+        if a.editor.doc.block_at_line(n) is .Some(i) { a.editor.jump_to(i) }
+    }
+    true
+}
+
+fn App.reload_note(mut a: App) -> bool needs { std.sys.Fs } {
+    let path = a.prefs.current.clone()
+    let body = try { read_note(a.prefs.root, path)? } catch {
+        emerald.core.Fail { message, .. } => {
+            a.error = message
+            return false
+        }
+    }
+    a.idx.insert(path, body)
+    // The kept editor must not win over the file.
+    a.editor.changed = false
+    a.load(path, body)
+    a.error = ""
+    a.connections()
+    true
+}
+
+fn App.carry_out(mut a: App, kind: Dialog) needs { std.sys.Fs, std.sys.Clock } fails { emerald.core.Fail } {
+    let name = a.query.trim()
+    if (kind == .New || kind == .Folder) && !a.target.is_empty() { name = "${a.target}/${name}" }
+    match kind {
+        .Query => a.create_query()?
+        .Folder => {
+            emerald.core.create_folder(a.prefs.root, name)?
+            let _ = a.show_folder(name)
+        }
+        .Rename => {
+            let to = a.new_path()?
+            a.move_item(.Some(to))?
+        }
+        .Delete => a.move_item(.None)?
+        .Search | .New | .Copy | .Reload | .Help | .About => {
+            let path = emerald.core.note_path(name)?
+            let content = if kind == .Copy { a.editor.markdown() } else { "" }
+            emerald.core.create(a.prefs.root, path, std.bytes.of_str(content))?
+            if kind == .Copy {
+                a.failed = false
+                a.dirty = .None
+                a.editor.changed = false
+                a.error = ""
+            }
+            if !a.open(path, true) { fail emerald.core.Fail { message: a.error.clone() } }
+        }
+    }
+    if kind == .Folder || a.scanning { a.refresh() }
+}
+
+/// Where the rename dialog moves its target.
+fn App.new_path(a: App) -> str fails { emerald.core.Fail } {
+    if a.target_dir {
+        let name = a.query.trim()
+        if name.contains("/") { fail emerald.core.Fail { message: "Enter a folder name without slashes." } }
+        let dir = emerald.core.folder(a.target).to_owned()
+        return if dir.is_empty() { name } else { "${dir}/${name}" }
+    }
+    if a.idx.has(a.target) { return emerald.core.note_path(a.query)? }
+    let ext = if emerald.core.cut_last(a.target, ".") is .Some(parts) { ".${parts.1}" } else { "" }
+    file_path(a.query, ext)?
+}
+
+/// Moves a file or folder that was dropped on a folder.
+fn App.move_into(mut a: App, path: str, is_dir: bool, dir: str) needs { std.sys.Fs, std.sys.Clock } {
+    if !a.save() { return }
+    let name = emerald.core.file_name(path).to_owned()
+    a.target = path.clone()
+    a.target_dir = is_dir
+    a.error = ""
+    try {
+        a.move_item(.Some(if dir.is_empty() { name } else { "${dir}/${name}" }))?
+        // A scan that started before the move would bring the old path back.
+        if a.scanning { a.refresh() }
+    } catch {
+        emerald.core.Fail { message, .. } => a.error = "Couldn’t move ${path}. ${message}"
+    }
+}
+
+/// A file or folder that moved, or went to the trash without `new`.
+struct Renaming { old: str, new: Option<str>, is_dir: bool }
+
+fn Renaming.covers(r: Renaming, path: str) -> bool { path == r.old || (r.is_dir && path.starts_with("${r.old}/")) }
+
+fn Renaming.of(r: Renaming, path: str) -> Option<str> {
+    let name = r.new.clone() ?? return .None
+    .Some("${name}${path[r.old.len()..]}")
+}
+
+/// Applies the change to a sorted list of paths.
+fn Renaming.sorted(r: Renaming, mut list: Vec<str>) {
+    let hits: Vec<str> = [p.clone() for p in list if r.covers(p)]
+    for p in hits { emerald.core.remove_path(mut list, p) }
+    for p in hits { if r.of(p) is .Some(to) { emerald.core.add_path(mut list, to) } }
+}
+
+fn App.move_item(mut a: App, new: Option<str>) needs { std.sys.Fs, std.sys.Clock } fails { emerald.core.Fail } {
+    let r = Renaming { old: a.target.clone(), new: new.clone(), is_dir: a.target_dir }
+    if new is .Some(to) && to == r.old { return }
+    let moved = a.idx.move_item(a.prefs.root, r.old, new.clone(), r.is_dir)?
+    let active = r.covers(a.prefs.current)
+    r.sorted(mut a.idx.queries)
+    r.sorted(mut a.idx.images)
+    r.sorted(mut a.idx.folders)
+    if !r.is_dir && r.new is .Some(to) { a.idx.add_folders(to) }
+    r.sorted(mut a.prefs.collapsed)
+    r.sorted(mut a.prefs.favorites)
+    a.pictures.ready = []
+    let query = if a.active_query is .Some(q) { q.path.clone() } else { "" }
+    if !query.is_empty() && r.covers(query) { if r.of(query) is .Some(to) { a.rename_query(to) } else { a.active_query = .None } }
+    let image = if a.active_image is .Some(open) { open.0.clone() } else { "" }
+    if !image.is_empty() && r.covers(image) {
+        let old = std.mem.replace(mut a.active_image, .None)
+        if r.of(image) is .Some(to) && move old is .Some(open) { a.active_image = .Some((to, open.1)) }
+    }
+    for i in 0..a.prefs.folded.len() {
+        let path = a.prefs.folded[i].path.clone()
+        if r.covers(path) { a.prefs.folded[i].path = r.of(path) ?? "" }
+    }
+    a.prefs.folded.retain { f => !f.path.is_empty() }
+    let paths: Vec<str> = [n.path.clone() for n in a.idx.notes if r.covers(n.path)]
+    for path in paths {
+        let editor = a.unpark(path)
+        let body = a.text_of(path)
+        a.idx.remove(path)
+        if r.of(path) is .Some(to) {
+            a.idx.insert(to, body)
+            if move editor is .Some(e) { a.parked.push((to, e)) }
+        }
+    }
+    let current = a.prefs.current.clone()
+    a.back = relist(a.back, r, current)
+    a.forward = relist(a.forward, r, current)
+    a.prefs.tabs = relist(a.prefs.tabs, r, current)
+    if active {
+        if r.of(current) is .Some(to) {
+            a.prefs.current = to
+        } else {
+            a.forget_tab(current)
+            if a.prefs.current.is_empty() && !a.idx.notes.is_empty() {
+                let next = a.idx.notes[0].path.clone()
+                let _ = a.open(next, false)
+            }
+        }
+    }
+    for change in moved.updated {
+        a.idx.insert(change.0, change.1)
+        if change.0 == a.prefs.current {
+            let graph = a.graph
+            a.load(change.0, change.1)
+            a.graph = graph
+        }
+    }
+    if moved.skipped > 0 { a.error = "Moved, but links in ${moved.skipped} note(s) were not updated because the files changed on disk." }
+    a.rebuild()
+}
+
+/// Applies the change to a list in its order. The active tab stays for `forget_tab`, which picks its neighbor.
+fn relist(list: Vec<str>, r: Renaming, current: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in list { if !r.covers(p) { out.push(p.clone()) } else if r.of(p) is .Some(to) { out.push(to) } else if p == current { out.push(p.clone()) } }
+    out
+}

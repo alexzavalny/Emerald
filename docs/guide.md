@@ -28,15 +28,21 @@ Emerald remembers open tabs and folded sections in preferences for the last vaul
 
 Type **/** at the start of a block for headings, tasks, tables, images, lists, quotes, code, and dividers. Type **[[** for note suggestions. Links support `[[Note]]`, `[[Note|label]]`, `[[Note#Heading]]`, and `[[Note#^id]]`. Copying a block link adds a visible Markdown anchor to the source file. Click an inactive link to open its target. Click a hashtag to search for it.
 
-Type `/image` and press **Enter** to choose a PNG, JPEG or WebP file. You can also choose **Image** from a paragraph’s six-dot menu to insert a picture below it. Pictures stay visible when clicked. Choose **Replace image** from the six-dot menu, or click an unavailable picture to replace it. Use **⌘ /** to edit the Markdown source. A picture in the first block becomes the cover above the title.
+Type `/image` and press **Enter** to choose a PNG, JPEG or WebP file. You can also choose **Image** from a paragraph’s six-dot menu to insert a picture below it. Pictures stay visible when clicked. Choose **Replace image** from the six-dot menu, or click an unavailable picture to replace it. Use **⌘ /** to edit the Markdown source.
+
+Point at a note’s title and click **Cover** to put a picture above it. Point at the cover to change or remove it. Emerald saves it as the `cover` property, such as `cover: "Assets/Lake.png"`, relative to the note. iPhone and iPad don’t show covers yet.
 
 ## Live Blocks
+
+On iPhone and iPad, tap **Live Blocks** in the writing toolbar or type `/imdb`, `/fide` or `/chess` on its own line and press Return. Tap a result to insert a card. Tap the card to see all rounds or details, open the source, refresh, copy the link or Markdown, change the selection or remove the block.
+
+Open **Vault → Live Block Settings** on each device to enter your OMDb key and Chess-Results API base address without `/api/v1`. Both stay in local app preferences. FIDE works without configuration. The Markdown travels with your notes and each device keeps its own cache.
 
 ### FIDE
 
 Choose **/ → Live Blocks → FIDE** or type `/fide` and press **Enter** on Mac. Search for a player by name, numeric FIDE ID or profile link. The picker shows federation and ID to help distinguish players with similar names. No API key is required.
 
-Emerald saves a reference such as `![Magnus Carlsen](fide:1503014)`. The card links to the official FIDE profile. It shows the player’s title, federation, birth year, portrait and classical, rapid and blitz ratings when available. A dash means no rating was reported. iPhone and iPad show the name.
+Emerald saves a reference such as `![Magnus Carlsen](fide:1503014)`. The card links to the official FIDE profile. It shows the player’s title, federation, birth year, portrait and classical, rapid and blitz ratings when available. A dash means no rating was reported.
 
 Player searches and IDs go to [Lichess](https://lichess.org/api#tag/FIDE), which provides FIDE rating list data and available photos. Emerald caches details for 24 hours and pictures for 30 days. Choose **Reload** from the six-dot or right-click menu to download both again. Cached cards remain readable offline.
 
@@ -44,17 +50,17 @@ Player searches and IDs go to [Lichess](https://lichess.org/api#tag/FIDE), which
 
 On Mac, choose **/ → Live Blocks → Chess results** or type `/chess` and press **Enter**. Search by player name to list their tournaments, newest first, or paste a player’s link from Chess-Results.
 
-Emerald saves a reference such as `![Jane Doe · Riga Open](chess-results:1234567/12)`: the tournament number, then the player’s starting number. The card shows the score, rank, performance and every round. A dash means the value is missing or the round has no result yet. Starting numbers can change before round 1, so check the name on cards added early. iPhone and iPad show the name.
+Emerald saves a reference such as `![Jane Doe · Riga Open](chess-results:1234567/12)`: the tournament number, then the player’s starting number. The card shows the score, rank, performance and every round. A dash means the value is missing or the round has no result yet. Starting numbers can change before round 1, so check the name on cards added early.
 
-Results come from your own Chess-Results API. Put its address, without `/api/v1`, in `~/Library/Application Support/Emerald/chess-results.url`, then reopen Emerald. Player searches and visible tournament and player numbers go to that address. Results are cached for an hour and stay readable offline. Choose **Reload** from the six-dot or right-click menu to update them sooner.
+Results come from your own Chess-Results API. On Mac, put its address, without `/api/v1`, in `~/Library/Application Support/Emerald/chess-results.url`, then reopen Emerald. Player searches and visible tournament and player numbers go to that address. Results are cached for an hour and stay readable offline. Choose **Reload** from the six-dot or right-click menu to update them sooner.
 
 ### IMDb
 
 On Mac, choose **/ → Live Blocks → IMDb** or type `/imdb` and press **Enter**. Search by title, paste an IMDb title link, or enter an ID like `tt0133093`. Use the arrow keys and **Enter** to choose a result.
 
-Set, replace or remove your [OMDb API key](https://www.omdbapi.com/apikey.aspx) in **Settings** (**⌘ ,**). Emerald saves it in a private plain-text file at `~/Library/Application Support/Emerald/omdb.key`. Searches and visible title IDs go to OMDb. Poster requests go to Amazon’s media host.
+On Mac, set, replace or remove your [OMDb API key](https://www.omdbapi.com/apikey.aspx) in **Settings** (**⌘ ,**). Emerald saves it in a private plain-text file at `~/Library/Application Support/Emerald/omdb.key`. Searches and visible title IDs go to OMDb. Poster requests go to Amazon’s media host.
 
-Only the reference is saved in the note, for example `![The Matrix](imdb:tt0133093)`. The card is read-only. Right-click it to reload, change the movie, copy the link or Markdown, or delete it. Click **IMDb ↗** to open the title. iPhone and iPad show the title in reading mode.
+Only the reference is saved in the note, for example `![The Matrix](imdb:tt0133093)`. The card is read-only. Right-click it to reload, change the movie, copy the link or Markdown, or delete it. Click **IMDb ↗** to open the title.
 
 Movie details are cached for seven days and posters for 30 days. Choose **Reload** from the six-dot or right-click menu to download both again. Older details stay visible while Emerald refreshes them or when you’re offline. Reloading a card leaves the note and its undo history untouched.
 
@@ -121,12 +127,12 @@ Run `emerald --help` for every command. Use `--vault DIR` before the command for
 | ⌘ Z / ⇧ ⌘ Z | Undo / redo |
 | ⌘ S / ⌘ R | Save now / rescan files |
 
-Click the title to rename or move a note. The **…** menu also offers a copy, Finder, and trash. Moving or renaming leaves links in other files untouched. Update those links manually.
+PNG, JPEG and WebP pictures appear in the sidebar’s **Files** list. Click one to view it, and press **⌘ W** to go back to your note. Drag a note, picture or folder in the list onto a folder to move it there, or onto the empty space below to move it to the top level. Press **Escape** to cancel. You can also click the title to rename or move a note. The **…** menu also offers a copy, Finder, and trash. Moving or renaming a note or folder updates `[[links]]`, Markdown links and picture paths across the vault, except inside code. Notes changed by another app in the meantime are left alone, and Emerald tells you how many. Saved queries keep their original folder.
 
 ## Local files and recovery
 
 - Each note is UTF-8 Markdown. Each line is a block, except for grouped triple-backtick code fences and Markdown tables. Blank lines are preserved. The filename provides the title. Source mode is available for whole-note edits and Markdown syntax outside the rendered subset.
-- Emerald copies imported pictures to an `Assets` folder next to the note and writes relative Markdown links. Removing or replacing a block leaves the image file intact for other notes. When moving a note between folders, move the related assets or update its links.
+- Emerald copies imported pictures to an `Assets` folder next to the note and writes relative Markdown links. Removing or replacing a block leaves the image file intact for other notes. When a note moves to another folder, its pictures stay where they are and the links point back to them.
 - The in-memory index powers search, wiki backlinks, and graphs. Hidden entries and symbolic links are skipped. The app rescans on focus or **⌘ R**. Preferences for the last vault live in `~/Library/Application Support/Emerald/prefs.json`.
 - After about 330 ms of inactivity, edits are saved through a temporary file in the same folder. If the file changed on disk, choose **Save copy** to keep both versions or **Reload** to discard local edits. On a forced app exit that reaches the exit handler with an unsaved conflict, check the app support folder for a recovered copy.
 - Deleted notes move to the vault’s hidden `.trash` folder. In Finder press **⇧ ⌘ .** to show hidden files, then move the note back. Renaming and trashing require a filesystem supporting hard links.

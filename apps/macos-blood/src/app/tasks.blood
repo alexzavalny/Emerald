@@ -1,0 +1,102 @@
+/// Slow work, done by a few background workers.
+namespace emerald
+
+pub enum Task {
+    Scan { no: u64, root: str },
+    Picture { root: str, path: str },
+    Fetch { service: emerald.live.Service, key: str, provider: emerald.core.Provider, id: str, force: bool },
+    Search { service: emerald.live.Service, key: str, provider: emerald.core.Provider, query: str },
+    Flags { path: str, rows: Vec<u64> },
+    Generate { key: str, prompt: str, block: str },
+}
+
+pub struct Bitmap { pub rgba: Vec<u8>, pub w: u32, pub h: u32 }
+
+pub enum Done {
+    Scan { no: u64, idx: emerald.core.Index },
+    Picture { path: str, picture: Bitmap },
+    NoPicture { path: str, message: str },
+    Card { key: str, card: emerald.live.Card, ttl: u64 },
+    Art { key: str, picture: Bitmap },
+    Fetched { key: str, error: str },
+    Found { key: str, hits: Vec<emerald.live.Hit>, error: str },
+    Flag { row: u64, picture: Bitmap },
+    Reply { text: str, error: str },
+}
+
+/// Works until the queue closes. `gate` holds the time before which Lichess may not be asked.
+pub fn work(tasks: std.sync.Channel<Task>, done: std.sync.Channel<Done>, gate: std.sync.Mutex<u64>) needs { Mac, std.sys.Fs, std.sys.Clock } {
+    loop {
+        let task = tasks.recv() ?? return
+        carry(task, gate, { move d =>
+            let _ = done.send(d).is_ok()
+            Mac.wake()
+        })
+    }
+}
+
+/// Does one task. `give` takes each result as it comes.
+fn carry(move task: Task, gate: std.sync.Mutex<u64>, give: |move Done| -> ()) needs { Mac, std.sys.Fs, std.sys.Clock } {
+    match move task {
+        .Scan { no, root } => give(.Scan { no, idx: emerald.core.Index.scan(root) })
+        .Picture { root, path } => {
+            try {
+                let p = read_picture(emerald.core.checked(root, path)?)?
+                give(.Picture { path: path.clone(), picture: Bitmap { rgba: p.rgba, w: p.w, h: p.h } })
+            } catch {
+                emerald.core.Fail { message, .. } => give(.NoPicture { path: path.clone(), message })
+            }
+        }
+        .Fetch { service, key, provider, id, force } => fetch_card(service, key, provider, id, force, gate, give)
+        .Search { service, key, provider, query } => {
+            try {
+                give(.Found { key: key.clone(), hits: service.search(gate, provider, query)?, error: "" })
+            } catch {
+                emerald.core.Fail { message, .. } => give(.Found { key: key.clone(), hits: [], error: message })
+            }
+        }
+        .Flags { path, rows } => cut_flags(path, rows, give)
+        .Generate { key, prompt, block } => {
+            let text = ""
+            let error = ""
+            try { text = ask_openai(key, prompt, block)? } catch { emerald.core.Fail { message, .. } => error = message }
+            give(.Reply { text, error })
+        }
+    }
+}
+
+fn fetch_card(service: emerald.live.Service, key: str, provider: emerald.core.Provider, id: str, force: bool, gate: std.sync.Mutex<u64>, give: |move Done| -> ()) needs { Mac, std.sys.Fs, std.sys.Clock } {
+    let url = ""
+    let error = ""
+    let result = try service.resolve(gate, provider, id, force, { move card, ttl =>
+        url = match card {
+            .Movie { movie } => movie.poster.clone()
+            .Player { player } => if player.photo is .Some(p) { p.medium.clone() } else { "" }
+            .Standing { .. } => ""
+        }
+        give(.Card { key: key.clone(), card, ttl })
+    })
+    if result is .Err(e) { error = e.message.clone() }
+    if service.artwork(provider, id, url, force) is .Some(bytes) && artwork(bytes) is .Some(picture) { give(.Art { key: key.clone(), picture }) }
+    give(.Fetched { key: key.clone(), error })
+}
+
+fn artwork(bytes: [u8]) -> Option<Bitmap> needs { Mac } {
+    let info = Vec.filled<u32>(3, 0)
+    let size = Mac.picture(bytes, 360, mut info)
+    if size < 0 { .None } else { .Some(Bitmap { rgba: taken(size.to_u64()), w: info[0], h: info[1] }) }
+}
+
+/// Cuts flags of 32 by 32 pixels out of the picture with all of them.
+fn cut_flags(path: str, rows: Vec<u64>, give: |move Done| -> ()) needs { Mac, std.sys.Fs } {
+    let bytes = (try std.sys.Fs.read(path)).ok() ?? return
+    let info = Vec.filled<u32>(3, 0)
+    let size = Mac.picture(bytes, 32768, mut info)
+    if size < 0 { return }
+    let all = taken(size.to_u64())
+    let row = info[0].to_u64() * 4 * 32
+    for n in rows {
+        if (n + 1) * row > all.len() { continue }
+        give(.Flag { row: n, picture: Bitmap { rgba: all[n * row..(n + 1) * row].to_vec(), w: info[0], h: 32 } })
+    }
+}

@@ -1,0 +1,216 @@
+/// The sidebar: shortcuts, favorites, queries and the tree of files.
+namespace emerald
+
+/// Notes go by their title, everything else by its file name.
+fn App.tree_name(a: App, path: str) -> str { if a.idx.has(path) { emerald.core.title(path).to_owned() } else { emerald.core.file_name(path).to_owned() } }
+
+fn App.sidebar(mut a: App, mut g: Gui, r: ui.Rect) needs { Mac, std.sys.Fs, std.sys.Clock } {
+    let top = ui.Rect.new(r.x, r.y, r.w, 41.0)
+    drag_window(mut g, "drag sidebar", top)
+    if g.tool(id("hide sidebar"), r.right() - 26.0, r.y + 20.5, "side", "Hide sidebar", g.c.muted).clicked { a.prefs.hide_left = true }
+    let x = r.x + 12.0
+    let w = r.w - 24.0
+    let y = top.bottom() + 10.0
+    let new = g.click(id("new note"), ui.Rect.new(x, y, w, 38.0))
+    g.name(new, "New note")
+    g.fill(new.rect, if new.hovered { g.c.shade(0x7be9be, 0x096a4b) } else { g.c.mint }, 8.0)
+    g.icon(x + 20.0, y + 19.0, 19.0, g.c.side, "plus")
+    let _ = g.text(x + 38.0, y + 19.0, "New note", bold(16.0), g.c.side)
+    let _ = g.text_right(x + w - 12.0, y + 19.0, "⌘ N", font(14.0), g.c.shade(0x285846, 0xd2efe3))
+    if new.clicked { a.prompt(.New, "") }
+    y += 49.0
+    if g.row(id("search"), ui.Rect.new(x, y, w, ROW), "search", "Search", "⌘ K", false).clicked { a.prompt(.Search, "") }
+    y += ROW
+    if g.row(id("daily"), ui.Rect.new(x, y, w, ROW), "calendar", "Daily note", "⌘ T", false).clicked { a.daily() }
+    y += ROW
+    if g.row(id("graph"), ui.Rect.new(x, y, w, ROW), "graph", "Graph view", "⌘ G", a.graph).clicked { a.toggle_graph() }
+    y += ROW + 13.0
+    g.line((x + 6.0, y + 0.5), (x + w - 6.0, y + 0.5), g.c.line)
+    y += 13.0
+    let list = ui.Rect.new(x, y, w, std.num.max(r.bottom() - 55.0 - y, 0.0))
+    g.scroll(id("files"), list) { mut g, top =>
+        let rows = ui.Rect.new(list.x, list.y, w - g.gutter(id("files")), list.h)
+        let next = a.favorites(mut g, rows, top)
+        next = a.queries(mut g, rows, next)
+        a.files(mut g, rows, next)
+    }
+    a.footer(mut g, ui.Rect.new(r.x, r.bottom() - 54.0, r.w, 54.0))
+}
+
+/// A heading of the list. Returns the middle of its line.
+fn section(mut g: Gui, x: f32, y: f32, label: str) -> f32 needs { Mac } {
+    let _ = g.text(x + 10.0, y + 15.5, label, bold(13.0), g.c.muted)
+    y + 15.5
+}
+
+fn App.favorites(mut a: App, mut g: Gui, view: ui.Rect, top: f32) -> f32 needs { Mac, std.sys.Fs } {
+    let shown: Vec<str> = [p.clone() for p in a.prefs.favorites if a.idx.has(p)]
+    if shown.is_empty() { return top }
+    let _ = section(mut g, view.x, top, "FAVORITES")
+    let y = top + 31.0
+    for path in shown {
+        let res = g.row(id("favorite ${path}"), ui.Rect.new(view.x, y, view.w, ROW), "file", emerald.core.title(path).to_owned(), "", false)
+        if res.hovered { a.pictures.hover(a.prefs.root, a.idx, path) }
+        if res.clicked { let _ = a.open(path, true) }
+        let menu = id("favorite menu ${path}")
+        if res.secondary { g.toggle(menu, g.x, g.y) }
+        if g.menu(menu, 160.0, [item("folder", "Show in Finder")]).is_some() { Mac.reveal(std.bytes.of_str("${a.prefs.root}/${path}")) }
+        y += ROW
+    }
+    y + 14.0
+}
+
+fn App.queries(mut a: App, mut g: Gui, view: ui.Rect, top: f32) -> f32 needs { Mac, std.sys.Fs } {
+    let cy = section(mut g, view.x, top, "QUERIES")
+    if g.tool(id("new query"), view.right() - 14.0, cy, "plus", "New query", g.c.muted).clicked { a.prompt(.Query, "") }
+    let y = top + 31.0
+    let open = if a.active_query is .Some(q) { q.path.clone() } else { "" }
+    for path in a.idx.queries.clone() {
+        let res = g.row(id("query ${path}"), ui.Rect.new(view.x, y, view.w, ROW), "table", emerald.core.title(path).to_owned(), "", path == open)
+        g.hint(res, path)
+        if res.clicked { a.open_query(path) }
+        let menu = id("query menu ${path}")
+        if res.secondary { g.toggle(menu, g.x, g.y) }
+        if g.menu(menu, 160.0, [item("edit", "Rename…"), item("trash", "Delete…")]) is .Some(i) { a.prompt(if i == 0 { .Rename } else { .Delete }, path) }
+        y += ROW
+    }
+    y
+}
+
+const LINE: f32 = 33.0
+
+/// Whether `path` is `dir` or something in it.
+fn inside(path: str, dir: str) -> bool { dir.is_empty() || path == dir || path.starts_with("${dir}/") }
+
+fn App.files(mut a: App, mut g: Gui, view: ui.Rect, top: f32) -> f32 needs { Mac, std.sys.Fs, std.sys.Clock } {
+    let cy = section(mut g, view.x, top, "FILES")
+    if g.tool(id("new folder"), view.right() - 17.0, cy, "newfolder", "New folder", g.c.muted).clicked { a.prompt(.Folder, "") }
+    if g.tool(id("refresh"), view.right() - 47.0, cy, "refresh", "Refresh files  ⌘ R", g.c.muted).clicked && a.save() { a.refresh() }
+    let start = top + 31.0
+    let bottom = start + a.tree.len().to_f32() * LINE
+    let tree = a.tree.clone()
+    for i in 0..tree.len() {
+        let r = ui.Rect.new(view.x, start + i.to_f32() * LINE, view.w, LINE)
+        if g.visible(r) { a.file_row(mut g, r, tree[i].0, tree[i].1) }
+    }
+    if a.held.is_some() { a.drop_file(mut g, view, top, start) }
+    bottom
+}
+
+fn App.file_row(mut a: App, mut g: Gui, r: ui.Rect, path: str, is_dir: bool) needs { Mac, std.sys.Fs } {
+    let depth: u64 = 0
+    for b in std.bytes.of_str(path) { if b == '/' { depth += 1 } }
+    let x = r.x + depth.to_f32() * 17.0
+    let cy = r.y + r.h / 2.0
+    let selected = if a.active_image is .Some(open) { open.0 == path } else { !a.graph && a.active_query.is_none() && a.prefs.current == path }
+    let res = g.click_and_drag(id("file ${path}"), r)
+    g.name(res, path)
+    if res.hovered { g.cursor = .Hand }
+    if res.hovered && !selected { a.pictures.hover(a.prefs.root, a.idx, path) }
+    if res.dragged && res.down && a.held.is_none() { a.held = .Some((path.clone(), is_dir)) }
+    if selected || res.hovered { g.fill(inset(r, 0.0, 1.0), if selected { g.c.active } else { g.c.hover }, 6.0) }
+    let color = if selected { g.c.mint } else if res.hovered { g.c.text } else { g.c.body }
+    if is_dir {
+        g.icon(x + 12.0, cy, 13.0, g.c.muted, if emerald.core.contains_path(a.prefs.collapsed, path) { "right" } else { "down" })
+        g.icon(x + 32.0, cy - 1.0, 17.0, g.c.muted, "folder")
+    } else {
+        g.icon(x + 18.0, cy, 16.0, if selected { g.c.mint } else { g.c.dim }, if emerald.core.contains_path(a.idx.images, path) { "image" } else { "file" })
+    }
+    let from = x + (if is_dir { 49.0f32 } else { 36.0 })
+    let add = is_dir && a.held.is_none() && g.over(r)
+    let name = a.tree_name(path)
+    let end = r.right() - (if add { 32.0f32 } else { 2.0 })
+    g.text_to(from, cy, end, name, font(15.7), color)
+    if from + g.width(name, font(15.7)) > end { g.hint(res, name) }
+    if add && g.tool(id("new in ${path}"), r.right() - 16.0, cy, "plus", "New note here", g.c.muted).clicked { a.prompt(.New, "${path}/") }
+    let menu = id("file menu ${path}")
+    if res.secondary { g.toggle(menu, g.x, g.y) }
+    let items: Vec<Item> = []
+    if is_dir { items.push(item("newfolder", "New subfolder…")) }
+    items.push(item("folder", "Show in Finder"))
+    items.push(item("edit", "Rename…"))
+    items.push(item("trash", "Delete…"))
+    if g.menu(menu, 160.0, items) is .Some(i) {
+        match items[i].icon.clone() {
+            "newfolder" => a.prompt(.Folder, "${path}/")
+            "folder" => Mac.reveal(std.bytes.of_str("${a.prefs.root}/${path}"))
+            "edit" => a.prompt(.Rename, path)
+            _ => a.prompt(.Delete, path)
+        }
+    }
+    if !res.clicked { return }
+    if is_dir {
+        if emerald.core.contains_path(a.prefs.collapsed, path) { emerald.core.remove_path(mut a.prefs.collapsed, path) } else { emerald.core.add_path(mut a.prefs.collapsed, path) }
+        a.rebuild()
+        g.redo = true
+    } else if emerald.core.contains_path(a.idx.images, path) {
+        a.open_image(path)
+    } else {
+        let _ = a.open(path, true)
+    }
+}
+
+/// Follows the file that is being dragged, and moves it when it is let go.
+fn App.drop_file(mut a: App, mut g: Gui, view: ui.Rect, head: f32, start: f32) needs { Mac, std.sys.Fs, std.sys.Clock } {
+    let held = a.held.clone() ?? return
+    let (path, is_dir) = held
+    let released = g.event is .Up { .. }
+    if released || !g.button_down { a.held = .None }
+    if !holds(view, g.x, g.y) || g.y < head { return }
+    g.cursor = .Grab
+    let dir = ""
+    if g.y >= start {
+        let row = ((g.y - start) / LINE).to_u64()
+        if row < a.tree.len() { dir = if a.tree[row].1 { a.tree[row].0.clone() } else { emerald.core.folder(a.tree[row].0).to_owned() } }
+    }
+    if dir != emerald.core.folder(path) && !(is_dir && inside(dir, path)) {
+        // The rows of a folder follow each other, so one box covers them.
+        let from: Option<u64> = .None
+        let to: u64 = 0
+        for i in 0..a.tree.len() {
+            if !inside(a.tree[i].0, dir) { continue }
+            if from.is_none() { from = .Some(i) }
+            to = i + 1
+        }
+        if from is .Some(i) { g.fill(ui.Rect.new(view.x, start + i.to_f32() * LINE, view.w, (to - i).to_f32() * LINE), fade(g.c.mint, 0.15), 6.0) }
+        if released {
+            a.move_into(path, is_dir, dir)
+            g.redo = true
+            return
+        }
+    }
+    let name = a.tree_name(path)
+    let _ = g.text(g.x + 14.0, g.y + 12.0, name, font(14.0), g.c.text)
+    // Keep scrolling while the pointer rests near an edge.
+    let step: f32 = if g.y < view.y + 28.0 { -360.0 } else if g.y > view.bottom() - 28.0 { 360.0 } else { 0.0 }
+    if step != 0.0 {
+        let at = g.scroll_of(id("files")) + step * std.num.min(g.now - a.scrolled_at, 0.05).to_f32()
+        g.scroll_to(id("files"), at)
+        g.again = true
+    }
+    a.scrolled_at = g.now
+}
+
+/// The vault menu and the help button.
+fn App.footer(mut a: App, mut g: Gui, r: ui.Rect) needs { Mac, std.sys.Fs } {
+    g.line((r.x, r.y + 0.5), (r.right(), r.y + 0.5), g.c.line)
+    let box = inset(ui.Rect.new(r.x, r.y, r.w - 48.0, r.h), 7.0, 7.0)
+    let cy = r.y + r.h / 2.0
+    let res = g.click(id("vault"), box)
+    g.name(res, "Open a vault folder")
+    if res.hovered { g.fill(box, g.c.hover, 6.0) }
+    g.icon(box.x + 20.0, cy, 20.0, g.c.muted, "vault")
+    let name = emerald.core.file_name(a.prefs.root).to_owned()
+    g.text_to(box.x + 38.0, cy, box.right() - 27.0, if a.prefs.root.ends_with("/Documents/Emerald") { "Personal vault" } else { name }, font(15.5), g.c.body)
+    g.icon(box.right() - 13.0, cy, 13.0, g.c.muted, "down")
+    let menu = id("vault menu")
+    if res.clicked { g.toggle(menu, box.x, box.y - 4.0 * ROW - 18.0) }
+    match g.menu(menu, 222.0, [item("settings", "Settings…", "⌘ ,"), item("folder", "Open folder…", "⌘ O"), item("refresh", "Refresh vault", "⌘ R"), item("vault", "Show in Finder")]) {
+        .Some(0) => a.panel = .Some(Panel.settings())
+        .Some(1) => a.pick()
+        .Some(2) => if a.save() { a.refresh() }
+        .Some(3) => { let _ = Mac.open(std.bytes.of_str(a.prefs.root)) }
+        _ => {}
+    }
+    if g.tool(id("help"), r.right() - 27.0, cy, "help", "Keyboard shortcuts", g.c.muted).clicked { a.prompt(.Help, "") }
+}

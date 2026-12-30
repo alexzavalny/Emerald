@@ -1,0 +1,351 @@
+/// The live cards of the open notes, and how they look.
+namespace emerald
+
+struct Entry {
+    key: str,
+    reference: emerald.core.LiveRef,
+    card: Option<emerald.live.Card> = .None,
+    art: Option<ui.ImageId> = .None,
+    error: str = "",
+    expires: f64 = 0.0,
+    seen: f64 = 0.0,
+    loading: bool = false,
+    force: bool = false,
+}
+
+pub enum CardCommand { Change(emerald.core.Provider), Delete, Settings }
+
+/// Work for the background: a card to fetch, or a search.
+pub enum LiveJob {
+    Fetch { key: str, provider: emerald.core.Provider, id: str, force: bool },
+    Search { key: str, provider: emerald.core.Provider, query: str },
+}
+
+pub struct Live {
+    pub service: emerald.live.Service,
+    entries: Vec<Entry> = [],
+    /// Recent searches: key, time and results.
+    searches: Vec<(str, f64, Vec<emerald.live.Hit>)> = [],
+    searching: bool = false,
+    /// The search that failed, and why.
+    failed_key: str = "",
+    failed: str = "",
+    running: u64 = 0,
+    pub jobs: Vec<LiveJob> = [],
+    /// Pixels of flags are cut from one picture when first needed.
+    flags: Vec<(u64, ui.ImageId)> = [],
+    pub flags_wanted: Vec<u64> = [],
+    flags_asked: Vec<u64> = [],
+}
+
+/// The flags that are missing and were not asked for yet.
+pub fn Live.new_flags(mut l: Live) -> Vec<u64> {
+    let wanted = std.mem.replace(mut l.flags_wanted, [])
+    let rows: Vec<u64> = [n for n in wanted if !l.flags_asked.contains(n)]
+    for n in rows { l.flags_asked.push(n) }
+    rows
+}
+
+pub fn Live.ready(l: Live, provider: emerald.core.Provider) -> bool { provider != .Imdb || l.service.configured() }
+
+fn Live.find(l: Live, key: str) -> Option<u64> { l.entries.find_index { e => e.key == key } }
+
+pub fn Live.card_arrived(mut l: Live, key: str, move card: emerald.live.Card, ttl: u64, now: f64) {
+    let i = l.find(key) ?? return
+    l.entries[i].card = .Some(card)
+    l.entries[i].expires = now + ttl.to_f64()
+}
+
+pub fn Live.art_arrived(mut l: Live, key: str, image: ui.ImageId) {
+    let i = l.find(key) ?? return
+    l.entries[i].art = .Some(image)
+}
+
+pub fn Live.finished(mut l: Live, key: str, error: str, now: f64) {
+    if l.running > 0 { l.running -= 1 }
+    let i = l.find(key) ?? return
+    l.entries[i].loading = false
+    l.entries[i].error = error.clone()
+    if !error.is_empty() { l.entries[i].expires = now + 300.0 }
+}
+
+pub fn Live.searched(mut l: Live, key: str, move hits: Vec<emerald.live.Hit>, error: str, now: f64) {
+    l.searching = false
+    if !error.is_empty() {
+        l.failed_key = key.clone()
+        l.failed = error.clone()
+        return
+    }
+    if l.searches.len() >= 32 { l.searches = [] }
+    l.searches.retain { s => s.0 != key }
+    l.searches.push((key.clone(), now, hits))
+}
+
+/// Downloads details and artwork again. The old card stays until new data arrives.
+pub fn Live.reload(mut l: Live, reference: emerald.core.LiveRef) {
+    let i = l.find(reference.key()) ?? return
+    l.entries[i].force = true
+}
+
+fn Live.holds(l: Live, image: ui.ImageId) -> bool {
+    l.entries.find_index { e => e.art == .Some(image) }.is_some() || l.flags.find_index { f => f.1 == image }.is_some()
+}
+
+/// The entry for a card. Asks for its data when it is missing or old, at most three at a time.
+fn Live.request(mut l: Live, reference: emerald.core.LiveRef, now: f64) -> u64 {
+    let key = reference.key()
+    if l.find(key).is_none() {
+        if l.entries.len() >= 64 {
+            let oldest: Option<u64> = .None
+            for i in 0..l.entries.len() {
+                if l.entries[i].loading { continue }
+                if oldest is .Some(o) && l.entries[o].seen <= l.entries[i].seen { continue }
+                oldest = .Some(i)
+            }
+            if oldest is .Some(o) { let _ = (try l.entries.remove(o)).ok() }
+        }
+        l.entries.push(Entry { key: key.clone(), reference: reference.clone(), expires: now, seen: now })
+    }
+    let i = l.find(key) ?? 0
+    l.entries[i].seen = now
+    if !l.entries[i].loading && l.running < 3 && (l.entries[i].force || l.entries[i].expires <= now) {
+        l.running += 1
+        l.entries[i].loading = true
+        l.entries[i].error = ""
+        l.jobs.push(.Fetch { key, provider: reference.provider, id: reference.id.clone(), force: l.entries[i].force })
+        l.entries[i].force = false
+    }
+    i
+}
+
+const GAME_ROW: f32 = 25.0
+const GAMES_TOP: f32 = 124.0
+
+fn Entry.height(e: Entry) -> f32 { if e.card is .Some(.Standing { standing }) { 28.0 + GAMES_TOP + standing.games().len().to_f32() * GAME_ROW + 30.0 } else { 190.0 } }
+
+/// Draws a card. Returns its height, and what its menu or keys ask for.
+pub fn Live.card(mut l: Live, mut g: Gui, id_: u64, x: f32, y: f32, w: f32, source: str) -> (f32, Option<CardCommand>) needs { Mac } {
+    let reference = emerald.core.LiveRef.parse(source) ?? return (0.0, .None)
+    let i = l.request(reference, g.now)
+    let h = l.entries[i].height()
+    let r = ui.Rect.new(x, y, w, h)
+    let page = emerald.core.cut(reference.id, "/") ?? (reference.id[..], reference.id[..0])
+    let (url, label, credit) = match reference.provider {
+        .Imdb => ("https://www.imdb.com/title/${reference.id}/", "IMDb ↗", "via OMDb")
+        .Fide => ("https://ratings.fide.com/profile/${reference.id}", "FIDE ↗", "via Lichess")
+        .ChessResults => ("https://chess-results.com/tnr${page.0}.aspx?lan=1&art=9&snr=${page.1}", "Chess-Results ↗", "")
+    }
+    let command: Option<CardCommand> = .None
+    let res = g.click(id_, r)
+    g.name(res, reference.label)
+    if res.clicked { g.select(id_, 0, 0) }
+    let focused = g.focus == id_
+    if focused && (g.key(.Backspace, NONE) || g.key(.Delete, NONE)) { command = .Some(.Delete) }
+    if focused && g.event is .Down { .. } && !res.pressed { g.blur() }
+    g.boxed(r, g.c.surface, 12.0, 1.0, if focused { g.c.mint } else { g.c.border })
+    let inner = inset(r, 14.0, 14.0)
+    let left = match reference.provider {
+        .Imdb => movie_card(mut g, inner, reference, l.entries[i])
+        .Fide => l.player_card(mut g, inner, reference, i)
+        .ChessResults => standing_card(mut g, inner, reference, l.entries[i])
+    }
+    let body = ui.Rect.new(left, inner.y, inner.right() - left, inner.h)
+    let cy = body.bottom() - 9.5
+    let link_w: f32 = if reference.provider == .ChessResults { 112.0 } else { 59.0 }
+    let _ = g.text(body.x, cy, label, bold(13.0), g.c.mint)
+    let link = g.click(sub(id_, 1), ui.Rect.new(body.x, cy - 9.5, link_w, 19.0))
+    g.name(link, label)
+    if link.clicked { let _ = Mac.open(std.bytes.of_str(url)) }
+    let info = body.x + link_w + 4.0
+    if !l.ready(reference.provider) {
+        let _ = g.text(info, cy, "Settings…", font(13.0), g.c.mint)
+        let set = g.click(sub(id_, 2), ui.Rect.new(info, cy - 9.5, body.right() - info, 19.0))
+        g.name(set, "Configure OMDb")
+        if set.clicked { command = .Some(.Settings) }
+    } else if l.entries[i].card.is_some() {
+        g.text_to(info, cy, body.right(), if l.entries[i].error.is_empty() { credit } else { "Cached · Refresh failed" }, font(12.0), g.c.muted)
+    }
+    let menu = sub(id_, 3)
+    if res.secondary { g.toggle(menu, g.x, g.y) }
+    match g.menu(menu, 170.0, [item("reload", "Reload"), item("edit", "Change…"), Item {}, item("link", "Copy link"), item("copy", "Copy Markdown"), Item {}, item("trash", "Delete")]) {
+        .Some(0) => l.reload(reference)
+        .Some(1) => command = .Some(.Change(reference.provider))
+        .Some(3) => copy_text(url)
+        .Some(4) => copy_text(source)
+        .Some(6) => command = .Some(.Delete)
+        _ => {}
+    }
+    (h, command)
+}
+
+fn lower(r: ui.Rect, y: f32) -> ui.Rect { ui.Rect.new(r.x, r.y + y, r.w, std.num.max(r.h - y, 0.0)) }
+
+fn status_of(e: Entry, loading: str) -> str { if e.error.is_empty() { loading.clone() } else { e.error.clone() } }
+
+/// Draws a movie. Returns the left edge of its text.
+fn movie_card(mut g: Gui, inner: ui.Rect, reference: emerald.core.LiveRef, e: Entry) -> f32 needs { Mac } {
+    let body = inner
+    if inner.w > 365.0 {
+        let cover = ui.Rect.new(inner.x, inner.y, 108.0, inner.h)
+        if e.art is .Some(image) {
+            g.picture(cover, image, 7.0)
+        } else {
+            g.fill(cover, g.c.hover, 7.0)
+            let (cx, cy) = mid(cover)
+            g.text_mid(cx, cy, "IMDb", bold(19.0), g.c.muted)
+        }
+        body = ui.Rect.new(inner.x + 124.0, inner.y, inner.w - 124.0, inner.h)
+    }
+    let heading = body
+    let title = reference.label.clone()
+    if e.card is .Some(.Movie { movie: m }) {
+        title = m.title.clone()
+        if !m.rating.is_empty() && body.w > 155.0 {
+            heading.w -= 65.0
+            let _ = g.text_right(body.right(), body.y + 12.0, "★ ${m.rating}", bold(16.0), g.c.gold)
+        }
+        let facts = std.text.join([s.clone() for s in [m.year.clone(), m.runtime.clone(), m.genre.clone()] if !s.is_empty()], "  ·  ")
+        g.excerpt(lower(body, 28.0), facts, font(13.0), g.c.muted, 1)
+        g.excerpt(lower(body, 53.0), m.plot, font(14.0), g.c.body, 3)
+        if !m.director.is_empty() { g.excerpt(lower(body, 108.0), "Director   ${m.director}", font(13.0), g.c.muted, 1) }
+        if !m.actors.is_empty() { g.excerpt(lower(body, 126.0), "Cast   ${m.actors}", font(13.0), g.c.muted, 1) }
+    } else {
+        g.excerpt(lower(body, 45.0), status_of(e, "Loading movie details…"), font(15.0), g.c.muted, 3)
+    }
+    g.excerpt(heading, if title.is_empty() { reference.id } else { title }, bold(21.0), g.c.text, 1)
+    body.x
+}
+
+/// The country behind a FIDE code, and the row of its flag.
+fn federation(code: str) -> (str, u64) {
+    for line in std.text.lines_views(FEDERATIONS) {
+        let parts = std.text.split_views(line, "\t")
+        if parts.len() == 3 && parts[0] == code { return (parts[1].to_owned(), std.num.parse_u64(parts[2]) ?? 0) }
+    }
+    (code.clone(), 0)
+}
+
+fn Live.player_card(mut l: Live, mut g: Gui, inner: ui.Rect, reference: emerald.core.LiveRef, i: u64) -> f32 needs { Mac } {
+    let body = inner
+    let name = reference.label.clone()
+    let art = l.entries[i].art
+    let credit = ""
+    if l.entries[i].card is .Some(.Player { player }) {
+        name = emerald.live.display_name(player.name)
+        if player.photo is .Some(p) && p.credit is .Some(c) { credit = c.clone() }
+    }
+    if inner.w > 365.0 {
+        let photo = ui.Rect.new(inner.x, inner.y, 132.0, 132.0)
+        if art is .Some(image) {
+            g.picture(photo, image, 9.0)
+            if !credit.is_empty() {
+                let r = ui.Rect.new(inner.x, photo.bottom() + 6.0, 132.0, 16.0)
+                g.excerpt(r, "© ${credit}", font(11.0), g.c.muted, 1)
+                let over = g.click(sub(id("credit"), i), r)
+                g.hint(over, credit)
+            }
+        } else {
+            g.fill(photo, g.c.active, 9.0)
+            let initials = ""
+            for part in move name.split_whitespace() { if std.text.char_count(initials) < 2 { initials.push(emerald.core.take_chars(part, 1)) } }
+            let (cx, cy) = mid(photo)
+            g.text_mid(cx, cy, initials, bold(36.0), g.c.mint)
+        }
+        body = ui.Rect.new(inner.x + 150.0, inner.y, inner.w - 150.0, inner.h)
+    }
+    let wanted: Option<u64> = .None
+    let shown = l.entries[i]
+    if shown.card is .Some(.Player { player: p }) {
+        let heading = body
+        if p.title is .Some(title) && !title.is_empty() {
+            let w: f32 = if title.len() > 2 { 42.0 } else { 34.0 }
+            let badge = ui.Rect.new(body.x, body.y + 2.0, w, 23.0)
+            g.fill(badge, g.c.active, 5.0)
+            let (cx, cy) = mid(badge)
+            g.text_mid(cx, cy, title, bold(13.0), g.c.mint)
+            heading = ui.Rect.new(body.x + w + 9.0, body.y, body.w - w - 9.0, body.h)
+        }
+        g.excerpt(heading, name, bold(21.0), g.c.text, 1)
+        let (country, row) = federation(p.federation.clone() ?? "")
+        let info = lower(body, 34.0)
+        if row > 0 {
+            let flag = l.flags.find_index { f => f.0 == row }
+            if flag is .Some(at) { g.picture(ui.Rect.new(info.x, info.y - 3.0, 24.0, 24.0), l.flags[at].1, 0.0) } else { wanted = .Some(row) }
+            info = ui.Rect.new(info.x + 31.0, info.y, info.w - 31.0, info.h)
+        }
+        let facts: Vec<str> = []
+        if !country.is_empty() { facts.push(country) }
+        if p.year is .Some(n) && n > 0 { facts.push("Born ${n}") }
+        facts.push("ID ${p.id}")
+        g.excerpt(info, std.text.join(facts, "  ·  "), font(14.0), g.c.muted, 1)
+        let w = body.w / 3.0
+        let ratings = [("Classical", p.standard), ("Rapid", p.rapid), ("Blitz", p.blitz)]
+        for k in 0..3u64 {
+            let n = ratings[k].1 ?? 0
+            figure(mut g, body, k, 84.0, ratings[k].0, if n > 0 { "${n}" } else { "—" }, if w < 68.0 { 11.0 } else { 13.0 }, if w < 68.0 { 17.0 } else { 23.0 })
+        }
+    } else {
+        g.excerpt(body, name, bold(21.0), g.c.text, 1)
+        g.excerpt(lower(body, 45.0), status_of(shown, "Loading player…"), font(15.0), g.c.muted, 3)
+    }
+    if wanted is .Some(row) && !l.flags_wanted.contains(row) { l.flags_wanted.push(row) }
+    body.x
+}
+
+/// One of three figures with a label above it.
+fn figure(mut g: Gui, body: ui.Rect, k: u64, y: f32, label: str, value: str, small: f32, large: f32) needs { Mac } {
+    let w = body.w / 3.0
+    let x = body.x + k.to_f32() * w
+    if k > 0 { g.line((x, body.y + y - 7.0), (x, body.y + y + 37.0), g.c.line) }
+    g.text_mid(x + w / 2.0, body.y + y, label, font(small), g.c.muted)
+    g.text_mid(x + w / 2.0, body.y + y + 27.0, value, bold(large), g.c.text)
+}
+
+fn standing_card(mut g: Gui, body: ui.Rect, reference: emerald.core.LiveRef, e: Entry) -> f32 needs { Mac } {
+    if !(e.card is .Some(.Standing { .. })) {
+        g.excerpt(body, reference.label, bold(21.0), g.c.text, 1)
+        g.excerpt(lower(body, 45.0), status_of(e, "Loading results…"), font(15.0), g.c.muted, 3)
+        return body.x
+    }
+    if e.card is .Some(.Standing { standing: s }) {
+        g.excerpt(body, s.name(), bold(21.0), g.c.text, 1)
+        let facts: Vec<str> = []
+        let performance: u64 = 0
+        if s.player is .Some(p) {
+            if p.title is .Some(t) && !t.is_empty() { facts.push(t.clone()) }
+            if p.federation is .Some(f) && !f.is_empty() { facts.push(f.clone()) }
+            performance = (p.performance_rating ?? 0).to_u64()
+        }
+        if s.tournament is .Some(t) && !t.name.is_empty() { facts.push(t.name.clone()) }
+        g.excerpt(lower(body, 30.0), std.text.join(facts, "  ·  "), font(14.0), g.c.muted, 1)
+        let rank = s.rank() ?? 0
+        figure(mut g, body, 0, 69.0, "Score", s.score() ?? "—", 13.0, 21.0)
+        figure(mut g, body, 1, 69.0, "Rank", if rank > 0 { "${rank}" } else { "—" }, 13.0, 21.0)
+        figure(mut g, body, 2, 69.0, "Performance", if performance > 0 { "${performance}" } else { "—" }, 13.0, 21.0)
+        let top = body.y + GAMES_TOP
+        for game in s.games() {
+            show_game(mut g, body, top, game)
+            top += GAME_ROW
+        }
+    }
+    body.x
+}
+
+fn show_game(mut g: Gui, body: ui.Rect, top: f32, game: emerald.live.Game) needs { Mac } {
+    g.line((body.x, top), (body.right(), top), g.c.line)
+    let cy = top + GAME_ROW / 2.0
+    if game.round is .Some(n) { let _ = g.text_right(body.x + 20.0, cy, "${n}", font(13.0), g.c.muted) }
+    if game.color is .Some(side) { g.boxed(around(body.x + 36.0, cy, 11.0, 11.0), if side == "white" { hex(0xffffff) } else { hex(0) }, 5.5, 1.0, g.c.dim) }
+    g.text_to(body.x + 52.0, cy, body.right() - 94.0, game.opponent_name, font(14.0), g.c.body)
+    let rating = game.opponent_rating ?? 0
+    let _ = g.text_right(body.right() - 42.0, cy, if rating > 0 { "${rating}" } else { "—" }, font(13.0), g.c.muted)
+    let result = game.result.clone() ?? ""
+    let color = if result == "1" || result == "+" { g.c.mint } else if result == "0" || result == "-" { g.c.red } else if result.is_empty() { g.c.dim } else { g.c.body }
+    g.text_mid(body.right() - 12.0, cy, if result == "0.5" { "½" } else if result.is_empty() { "—" } else { result }, bold(14.0), color)
+}
+
+test "a federation and its flag" {
+    assert(federation("LAT").0 == "Latvia")
+    assert(federation("NOR").0 == "Norway")
+    assert(federation("XYZ") == ("XYZ", 0))
+}

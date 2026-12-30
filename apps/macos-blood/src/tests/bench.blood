@@ -1,0 +1,130 @@
+/// Runs the whole interface without a window, for tests. The files live in memory.
+namespace emerald
+
+const SHIFT: ui.Mods = ui.Mods { shift: true }
+const CTRL: ui.Mods = ui.Mods { ctrl: true }
+const CMD_SHIFT: ui.Mods = ui.Mods { cmd: true, shift: true }
+const CMD_OPT: ui.Mods = ui.Mods { cmd: true, opt: true }
+
+struct Bench { s: Stage, now: f64 = 1.0 }
+
+fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/v/${emerald.core.folder(path)}")?
+    std.sys.Fs.write("/v/${path}", std.bytes.of_str(text))?
+}
+
+fn saved(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text("/v/${path}") ?? "(missing)" }
+
+fn is_file(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists("/v/${path}") ?? false }
+
+fn fake_image() -> Option<ui.ImageId> {
+    let slot = ui.ExternalSlot.new(1) ?? return .None
+    .Some(ui.ImageId.external(slot))
+}
+
+/// Opens the vault, or one note in it.
+fn bench(note: str = "") -> Bench needs { Mac, std.sys.Fs, std.sys.Clock } {
+    let service = emerald.live.Service { dir: "/cache" }
+    let app = App.new(Prefs { root: "/v", current: note.clone() }, "", service)
+    app.theme_changed = false
+    app.prefs.light = .Some(false)
+    let b = Bench { s: Stage { gui: Gui { still: true }, app, resources: "", start: 0 } }
+    b.s.app.refresh()
+    b.run()
+    b.run()
+    b
+}
+
+/// One turn of the main loop. Background work is done at once.
+fn Bench.run(mut b: Bench) needs { Mac, std.sys.Fs, std.sys.Clock } {
+    b.now += 0.02
+    let now = b.now
+    b.s.step(now)
+    loop {
+        let tasks = b.s.work()
+        if tasks.is_empty() { break }
+        let results: Vec<Done> = []
+        let gate = std.sync.Mutex.new(0u64)
+        for t in move tasks { carry(t, gate, { move d => results.push(d) }) }
+        let _ = std.sync.Mutex.into_inner(gate)
+        for d in move results { b.s.accept(d, now, { _ => fake_image() }) }
+        b.s.step(now)
+    }
+}
+
+fn Bench.send(mut b: Bench, move event: Event, x: f32 = -1.0, y: f32 = -1.0, mods: ui.Mods = NONE) needs { Mac, std.sys.Fs, std.sys.Clock } {
+    b.s.inbox.push(Input { event, x, y, mods })
+    b.run()
+}
+
+fn Bench.key(mut b: Bench, key: ui.KeyIn, mods: ui.Mods = NONE) needs { Mac, std.sys.Fs, std.sys.Clock } {
+    b.send(.Key { key, mods }, -1.0, -1.0, mods)
+    b.run()
+}
+
+fn Bench.cmd(mut b: Bench, c: u32) needs { Mac, std.sys.Fs, std.sys.Clock } { b.key(letter(c), CMD) }
+
+fn Bench.text(mut b: Bench, s: str) needs { Mac, std.sys.Fs, std.sys.Clock } {
+    b.send(.Text(s.clone()))
+    b.run()
+}
+
+fn Bench.paste(mut b: Bench, s: str) needs { Mac, std.sys.Fs, std.sys.Clock } {
+    b.s.gui.board = .Some(s.clone())
+    b.cmd('v')
+}
+
+fn Bench.press(mut b: Bench, x: f32, y: f32, button: ui.Button) needs { Mac, std.sys.Fs, std.sys.Clock } {
+    b.send(.Move, x, y)
+    b.send(.Down { button, clicks: 1 }, x, y)
+    b.send(.Up { button }, x, y)
+    b.run()
+}
+
+fn Bench.click(mut b: Bench, x: f32, y: f32) needs { Mac, std.sys.Fs, std.sys.Clock } { b.press(x, y, .Left) }
+
+fn Bench.drag(mut b: Bench, from: (f32, f32), to: (f32, f32)) needs { Mac, std.sys.Fs, std.sys.Clock } {
+    b.send(.Move, from.0, from.1)
+    b.send(.Down { button: .Left, clicks: 1 }, from.0, from.1)
+    b.send(.Move, to.0, to.1)
+    b.send(.Move, to.0, to.1)
+    b.send(.Up { button: .Left }, to.0, to.1)
+    b.run()
+}
+
+/// The middle of every visible text that reads `label`.
+fn Bench.find(b: Bench, label: str) -> Vec<(f32, f32)> {
+    let out: Vec<(f32, f32)> = []
+    for l in b.s.gui.layers { for m in l.marks { if m.shape is .Text { at, text, .. } && text == label { out.push(mid(at)) } } }
+    out
+}
+
+fn Bench.click_text(mut b: Bench, label: str) needs { Mac, std.sys.Fs, std.sys.Clock } {
+    let at = b.find(label)
+    assert at.len() > 0
+    b.click(at[at.len() - 1].0, at[at.len() - 1].1)
+}
+
+fn Bench.md(b: Bench) -> str { b.s.app.editor.markdown() }
+
+fn Bench.kind(b: Bench, i: u64) -> emerald.core.Kind { b.s.app.editor.doc.blocks[i].kind() }
+
+fn Bench.folded(b: Bench, i: u64) -> bool { b.s.app.editor.doc.blocks[i].folded }
+
+fn Bench.popup(b: Bench) -> bool { b.s.gui.open != 0 }
+
+/// Sends a dialog as if it was filled in.
+fn Bench.submit(mut b: Bench, kind: Dialog, target: str, query: Option<str> = .None) -> bool needs { Mac, std.sys.Fs, std.sys.Clock } {
+    b.s.app.prompt(kind, target)
+    if query is .Some(q) { b.s.app.query = q.clone() }
+    let ok = b.s.app.submit()
+    if ok { b.s.app.dialog = .None }
+    b.run()
+    ok
+}
+
+/// The middle of a row in the file tree.
+fn Bench.row(b: Bench, path: str) -> (f32, f32) {
+    let i = b.s.app.tree.find_index { t => t.0 == path } ?? 0
+    (92.0, 308.0 + 33.0 * i.to_f32())
+}

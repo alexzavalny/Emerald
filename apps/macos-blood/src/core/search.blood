@@ -1,0 +1,170 @@
+/// Search over whole notes: literal matches first, then all words in any order with small typos.
+namespace emerald.core
+
+@derive(Eq)
+pub struct Hit {
+    pub path: str,
+    /// Byte offset in the lowercased body. A match in the path has none.
+    offset: Option<u64>,
+}
+
+/// The first place of each word a query could mean.
+@derive(Copy)
+struct Word { start: u32, bytes: u8, letters: u8 }
+
+pub struct SearchText {
+    folded: str,
+    body_start: u64,
+    words: Vec<Word>,
+}
+
+struct Term { text: str, letters: u64, budget: u64 }
+
+fn has_letter_or_digit(s: str) -> bool {
+    for c in s.chars() { if std.text.is_alphanumeric(std.text.Char(c)) { return true } }
+    false
+}
+
+fn is_word(s: str) -> bool {
+    for c in s.chars() { if !std.text.is_alphabetic(std.text.Char(c)) { return false } }
+    true
+}
+
+fn terms(query: str) -> Vec<Term> {
+    let out: Vec<Term> = []
+    for text in move std.text.split_whitespace(query) {
+        // Keep Markdown fragments such as "- [ ]" literal.
+        if !has_letter_or_digit(text) { return [] }
+        let letters = std.text.char_count(text)
+        let budget: u64 = if letters < 4 || letters > 32 || !is_word(text) { 0 } else if letters < 8 { 1 } else { 2 }
+        out.push(Term { text, letters, budget })
+    }
+    out
+}
+
+/// Tries a deletion, insertion, substitution or swap at the first mismatch.
+fn within_edits(left: str, right: str, budget: u64) -> bool {
+    if budget == 0 { return left == right }
+    let i: u64 = 0
+    while i < left.len() && i < right.len() && left.byte(i) == right.byte(i) { i += 1 }
+    i = std.num.min(left.floor_char_boundary(i), right.floor_char_boundary(i))
+    let a = left[i..]
+    let b = right[i..]
+    if a.is_empty() { return std.text.char_count(b) <= budget }
+    if b.is_empty() { return std.text.char_count(a) <= budget }
+    let x = std.text.scalar_len(a.byte(0))
+    let y = std.text.scalar_len(b.byte(0))
+    let next = budget - 1
+    if within_edits(a[x..], b[y..], next) || within_edits(a[x..], b, next) || within_edits(a, b[y..], next) { return true }
+    if !std.text.matches_at(a, x, b[..y]) || !std.text.matches_at(b, y, a[..x]) { return false }
+    within_edits(a[x + y..], b[x + y..], next)
+}
+
+/// The number of edits and the place of the closest word.
+fn Term.correction(t: Term, note: SearchText) -> Option<(u64, u64)> {
+    for edits in 1..=t.budget {
+        for w in note.words {
+            let letters = w.letters.to_u64()
+            if letters > t.letters + edits || t.letters > letters + edits { continue }
+            let start = w.start.to_u64()
+            if within_edits(t.text, note.folded[start..start + w.bytes.to_u64()], edits) { return .Some((edits, start)) }
+        }
+    }
+    .None
+}
+
+pub fn SearchText.new(path: str, text: str) -> SearchText {
+    let folded = std.text.lower(path)
+    folded.push("\n")
+    let body_start = folded.len()
+    folded.push(std.text.lower(text))
+    let words: Vec<Word> = []
+    let seen = Set.new<u64>()
+    let letters: u64 = 0
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= folded.len() {
+        let step: u64 = 1
+        let letter = false
+        if i < folded.len() {
+            let b = folded.byte(i)
+            if b < 128 {
+                letter = std.text.is_ascii_alpha(b)
+            } else {
+                let d = std.text.decode_char(folded, i)
+                step = d.len
+                letter = std.text.is_alphabetic(d.c)
+            }
+        }
+        if letter {
+            letters += 1
+        } else {
+            // A 4–32 letter query can match a 3–34 letter word.
+            if letters >= 3 && letters <= 34 && seen.insert(std.hash.wyhash(folded[start..i], 0)) {
+                words.push(Word { start: start.to_u32(), bytes: (i - start).to_u8(), letters: letters.to_u8() })
+            }
+            start = i + step
+            letters = 0
+        }
+        i += step
+    }
+    SearchText { folded, body_start, words }
+}
+
+fn SearchText.body(s: SearchText) -> view str { s.folded[s.body_start..] }
+
+/// The line of the body that best matches, counted from zero.
+pub fn SearchText.matching_line(s: SearchText, query: str) -> Option<u64> {
+    let q = std.text.lower(std.text.trim_view(query))
+    let found = s.find(q, terms(q)) ?? return .None
+    let at = found.2 ?? return .None
+    .Some(std.text.count(s.body()[..at], "\n"))
+}
+
+/// The two parts of the score, lower is better, and the place in the body.
+fn SearchText.find(s: SearchText, query: str, terms: Vec<Term>) -> Option<(u64, u64, Option<u64>)> {
+    let path = s.folded[..s.body_start - 1]
+    if title(path).starts_with(query) { return .Some((0, 0, .None)) }
+    if path.contains(query) { return .Some((0, 1, .None)) }
+    if (try s.body().find(query)) is .Ok(at) { return .Some((0, 2, .Some(at))) }
+    // After literal matches, require every term, in any order.
+    if terms.is_empty() { return .None }
+    let cost: u64 = 1
+    let body: Option<u64> = .None
+    for term in terms {
+        let literal: Option<u64> = if terms.len() > 1 { (try s.folded.find(term.text)).ok() } else { .None }
+        let at = if literal is .Some(n) { n } else {
+            let c = term.correction(s) ?? return .None
+            cost += c.0
+            c.1
+        }
+        if at >= s.body_start && body.is_none() { body = .Some(at - s.body_start) }
+    }
+    .Some((cost, if body.is_some() { 1 } else { 0 }, body))
+}
+
+pub fn Hit.preview(hit: Hit, note: Note) -> str {
+    let at = hit.offset ?? return take_chars(hit.path, 125).to_owned()
+    // Lowercasing can change byte lengths. Line and character counts still
+    // locate the original text. Long lines stay near the match.
+    let head = std.text.get_view(note.search.body(), 0, at) ?? return hit.path.clone()
+    let line = std.text.count(head, "\n")
+    let column = std.text.char_count(if cut_last(head, "\n") is .Some(p) { p.1 } else { head })
+    let lines = std.text.lines_views(note.text)
+    let text: view str = if line < lines.len() { lines[line] } else { hit.path[..] }
+    let start: u64 = if column > 24 { column - 24 } else { 0 }
+    let shown = take_chars(text[byte_at(text, start)..], 125)
+    if start > 0 { "…${shown}" } else { shown.to_owned() }
+}
+
+pub fn Index.search(idx: Index, query: str) -> Vec<Hit> {
+    let q = std.text.lower(std.text.trim_view(query))
+    let words = terms(q)
+    let found: Vec<(u64, u64, Hit)> = []
+    for note in idx.notes {
+        if note.search.find(q, words) is .Some(f) { found.push((f.0, f.1, Hit { path: note.path.clone(), offset: f.2 })) }
+    }
+    // Notes are already in path order, and the sort is stable.
+    found.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } }
+    [f.2 for f in move found]
+}

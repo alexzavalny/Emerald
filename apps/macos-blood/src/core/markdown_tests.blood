@@ -1,0 +1,107 @@
+/// Blocks, tables, inline styles and properties.
+namespace emerald.core
+
+fn round_trip(text: str) -> bool { markdown(parse(text)) == text }
+
+test "every line keeps its spelling" {
+    for text in ["", "a\n\nb", "- [x] done\n  - [ ] sub\n3. three\n> q\n###### h", "```rust\nfn a() {}\n```\nafter", "```\nopen", "| a | b |\n|:--|--:|\n| 1 | 2 |\nafter", "\t* star\n---\n![a](b.png)"] {
+        assert round_trip(text)
+    }
+}
+
+test "kinds" {
+    let kinds: Vec<(str, Kind)> = [("a", .Text), ("## a", .Heading(2)), ("####### a", .Text), ("- a", .Bullet), ("12. a", .Number), ("- [ ] a", .Task(false)), ("* [X] a", .Task(true)), ("> a", .Quote), ("---", .Divider), ("![](a.png)", .Image), ("![x](fide:1503014)", .Live)]
+    for (line, kind) in kinds { assert Block.parse(line).kind() == kind }
+}
+
+test "typing a marker converts the block" {
+    let b = Block { text: "[] " }
+    assert b.autocomplete() == 3
+    assert b.kind() == .Task(false)
+    b.toggle()
+    assert b.prefix == "- [x] "
+    assert b.next_prefix() == "- [ ] "
+    let n = Block { text: "9. " }
+    assert n.autocomplete() == 3
+    assert n.next_prefix() == "10. "
+    let bullet = Block { prefix: "- ", text: "[ ] " }
+    assert bullet.autocomplete() == 4
+    assert bullet.kind() == .Task(false)
+    let code = Block.parse("a")
+    code.convert("```")
+    assert code.text == "```\na\n```"
+    code.convert("# ")
+    assert markdown([code]) == "# a"
+}
+
+test "block references" {
+    let b = Block.parse("Some text ^abc-1")
+    assert b.label() == "Some text"
+    assert Block.parse("Some ^no way").label() == "Some ^no way"
+}
+
+test "tables" {
+    let text = "| a | [[x\\|y]] |\n|---|:-:|\n| 1\\|2 | |\nend"
+    let blocks = parse(text)
+    assert blocks.len() == 2
+    let .Some(t) = blocks[0].table.clone() else { fail std.NotFound {} }
+    assert t.rows[1][0] == "1|2"
+    t.insert_column(1)
+    t.insert_row(1)
+    assert t.markdown("") == "| a |  | [[x\\|y]] |\n| --- | --- | :-: |\n|  |  |  |\n| 1\\|2 |  |  |" || t.rows[0][2] == "[[x|y]]"
+    t.paste(2, 2, "p\tq\nr\ts")
+    assert t.columns() == 4 && t.rows.len() == 4
+    assert Table.from_tsv("a\tb\nc\td").tsv() == "a\tb\nc\td"
+}
+
+fn styled(raw: str) -> str {
+    let parts = [raw[s.inner.0..s.inner.1].clone() for s in spans(raw)]
+    std.text.join(parts, ",")
+}
+
+test "inline styles" {
+    assert styled("a **bold** *it* `c` ~~s~~ #tag/x no#tag") == "bold,it,c,s,#tag/x"
+    assert styled("[[Note|label]] [web](https://a.b) [[open") == "label,web"
+    assert styled("**** ** x") == "** " || styled("****").is_empty()
+    let s = spans("я [[A#b]]")
+    assert s[0].outer == (3, 10)
+    assert s[0].style == .Link("A#b")
+}
+
+test "only complete references are live" {
+    let player = "![Magnus Carlsen](fide:1503014)"
+    assert (LiveRef.parse(player) ?? return).markdown() == player
+    for line in ["![x](fide:../123)", "![x](chess-results:1234567)", "![x](chess-results:1/2/3)", "![x](imdb:tt123)", "![x](https://example.org)"] {
+        assert LiveRef.parse(line).is_none()
+    }
+    assert Block.parse("![Матрица](imdb:tt0133093)").kind() == .Live
+    assert Block.parse("see ![x](fide:1503014)").kind() == .Text
+}
+
+test "properties keep unrelated lines" {
+    let text = "---\n# note\ntitle: \"A: b\"\ncount: 3\nlist: [\"a\", \"b\"]\n---\nBody"
+    let (p, at) = Properties.split(text)
+    assert text[at..] == "Body"
+    assert !p.locked
+    assert (p.get("title") ?? "") == "A: b"
+    assert (p.get("list") ?? "") == "[\"a\",\"b\"]"
+    p.set("count", .Some("4"), false)
+    p.set("new", .Some("x y"), false)
+    p.set("title", .None, false)
+    assert p.join("Body", false) == "---\n# note\ncount: 4\nlist: [\"a\", \"b\"]\nnew: \"x y\"\n---\nBody"
+    p.set("bad:key", .Some("x"), false)
+    assert p.get("bad:key").is_none()
+}
+
+test "properties too complex to edit are locked, and rules are not properties" {
+    assert Properties.split("---\ntags:\n  - a\n---\n").0.locked
+    assert Properties.split("---\nplain text\n---\n").1 == 0
+    assert Properties.split("---\nno end").1 == 0
+    let p = Properties {}
+    p.set("a", .Some("1"), true)
+    assert p.join("b", true) == "---\r\na: 1\r\n---\r\nb"
+    p.set("a", .None, true)
+    assert p.is_empty()
+    for key in ["true", "12", "null", " a", "a:b", ""] { assert !valid_key(key) }
+    assert valid_key("Год выхода")
+}

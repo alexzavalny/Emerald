@@ -1,4 +1,6 @@
-![Alpine lake](Assets/Alpine.png)
+---
+cover: "Assets/Alpine.png"
+---
 Emerald is a space for your thoughts. Every note is a **Markdown file** on your Mac, and every paragraph is a block you can move.
 ## Try the basics
 - [x] Open your first note

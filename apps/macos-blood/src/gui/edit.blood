@@ -1,0 +1,393 @@
+/// Text editing: caret, selection, clipboard and input methods.
+namespace emerald
+
+/// The state of the text that has the focus.
+pub struct EditState {
+    pub anchor: u64 = 0,
+    pub head: u64 = 0,
+    /// Text of an input method that is not final yet. It stands at the caret.
+    pub composing: str = "",
+    /// The x that Up and Down try to keep.
+    goal: Option<f32> = .None,
+    /// When the caret last moved, so that it does not blink while in use.
+    moved: f64 = 0.0,
+    typed: f64 = 0.0,
+    undo: Vec<(str, u64)> = [],
+    redo: Vec<(str, u64)> = [],
+}
+
+pub fn EditState.range(e: EditState) -> (u64, u64) { (std.num.min(e.anchor, e.head), std.num.max(e.anchor, e.head)) }
+
+/// Gives an edit area the focus with a selection.
+pub fn Gui.select(mut g: Gui, id: u64, anchor: u64, head: u64) {
+    let now = g.now
+    if g.focus != id { g.edit = EditState {} }
+    g.focus = id
+    g.edit.anchor = anchor
+    g.edit.head = head
+    g.edit.goal = .None
+    g.edit.moved = now
+}
+
+pub fn Gui.blur(mut g: Gui) {
+    g.focus = 0
+    g.edit = EditState {}
+}
+
+fn is_word(b: u8) -> bool { b >= 128 || std.text.is_ascii_alnum(b) || b == '_' }
+
+fn word_left(s: str, start: u64) -> u64 {
+    let at = start
+    while at > 0 && !is_word(s.byte(at - 1)) { at -= 1 }
+    while at > 0 && is_word(s.byte(at - 1)) { at -= 1 }
+    at
+}
+
+fn word_right(s: str, start: u64) -> u64 {
+    let at = start
+    while at < s.len() && !is_word(s.byte(at)) { at += 1 }
+    while at < s.len() && is_word(s.byte(at)) { at += 1 }
+    at
+}
+
+fn left(s: str, at: u64) -> u64 { if at == 0 { 0 } else { std.text.prev_grapheme(s, at) } }
+fn right(s: str, at: u64) -> u64 { if at >= s.len() { s.len() } else { std.text.next_grapheme(s, at) } }
+
+fn splice(mut text: str, from: u64, to: u64, new: str) { text = "${text[..from]}${new}${text[to..]}" }
+
+fn Gui.insert(mut g: Gui, mut text: str, new: str) {
+    let (from, to) = g.edit.range()
+    splice(mut text, from, to, new)
+    let at = from + new.len()
+    let focus = g.focus
+    g.select(focus, at, at)
+}
+
+/// Removes from the selection, or from the caret to `to`.
+fn Gui.erase(mut g: Gui, mut text: str, to: u64) -> bool {
+    if g.edit.anchor == g.edit.head { g.edit.anchor = to }
+    let (a, b) = g.edit.range()
+    if a == b { return false }
+    g.insert(mut text, "")
+    true
+}
+
+/// Where a movement key takes the caret, if `key` is one.
+pub fn Gui.motion(mut g: Gui, text: str, t: Galley, key: ui.KeyIn, mods: ui.Mods) -> Option<u64> {
+    let at = g.edit.head
+    let (a, b) = g.edit.range()
+    let chosen = a != b && !mods.shift
+    let row = t.row_of(at)
+    let ctrl = mods.ctrl && !mods.cmd && !mods.opt
+    match key {
+        .Left => .Some(if mods.cmd { t.rows[row].start } else if mods.opt { word_left(text, at) } else if chosen { a } else { left(text, at) })
+        .Right => .Some(if mods.cmd { t.row_end(row) } else if mods.opt { word_right(text, at) } else if chosen { b } else { right(text, at) })
+        .Home => .Some(t.rows[row].start)
+        .End => .Some(t.row_end(row))
+        .Up => {
+            if mods.cmd || row == 0 { return .Some(0) }
+            let x = g.edit.goal ?? t.caret(at).0
+            g.edit.goal = .Some(x)
+            .Some(t.at_x(row - 1, x))
+        }
+        .Down => {
+            if mods.cmd || row + 1 == t.rows.len() { return .Some(text.len()) }
+            let x = g.edit.goal ?? t.caret(at).0
+            g.edit.goal = .Some(x)
+            .Some(t.at_x(row + 1, x))
+        }
+        .Char { ch } => {
+            if !ctrl { return .None }
+            if ch == 'a' { .Some(t.rows[row].start) } else if ch == 'e' { .Some(t.row_end(row)) } else if ch == 'b' { .Some(left(text, at)) } else if ch == 'f' { .Some(right(text, at)) } else { .None }
+        }
+        .Tab | .Enter | .Escape | .Backspace | .Space | .Insert | .Delete | .PageUp | .PageDown | .F { .. } | .Hotkey { .. } => .None
+    }
+}
+
+/// The last caret position that still shows in `row`.
+fn Galley.row_end(t: Galley, row: u64) -> u64 {
+    let r = t.rows[row]
+    let soft = row + 1 < t.rows.len() && t.rows[row + 1].start == r.end
+    if soft && r.end > r.start { std.text.prev_grapheme(t.job.text, r.end) } else { r.end }
+}
+
+/// The text of a paste that is happening. Set `used` to keep it from the focused area.
+pub fn Gui.pasted(g: Gui) -> Option<str> needs { Mac } {
+    if g.used || !(g.event is .Key { key, mods } && same_key(key, letter('v')) && mods == CMD) { return .None }
+    .Some((g.board.clone() ?? clipboard_text() ?? "").replace("\r\n", "\n").replace("\r", "\n"))
+}
+
+/// Applies the event to the text of the focused area. Returns whether the text changed. `multiline`
+/// lets the text hold line breaks, and `enter` lets the Enter key type one.
+pub fn Gui.type_into(mut g: Gui, mut text: str, t: Galley, multiline: bool, enter: bool) -> bool needs { Mac } {
+    if g.used { return false }
+    let n = text.len()
+    g.edit.anchor = text.floor_char_boundary(std.num.min(g.edit.anchor, n))
+    g.edit.head = text.floor_char_boundary(std.num.min(g.edit.head, n))
+    let event = std.mem.replace(mut g.event, .None)
+    let changed = false
+    match event {
+        .Text(typed) => {
+            g.edit.composing = ""
+            let clean = if multiline { typed.clone() } else { typed.replace("\n", " ") }
+            g.insert(mut text, clean)
+            changed = !clean.is_empty()
+            g.used = true
+        }
+        .Compose { text: typed, .. } => {
+            g.edit.composing = typed.clone()
+            g.used = true
+        }
+        .Key { key, mods } => {
+            g.used = true
+            if !g.edit.composing.is_empty() {
+                // The input method still owns these keys.
+            } else if g.motion(text, t, key, mods) is .Some(to) {
+                let goal: Option<f32> = if key is .Up | .Down { g.edit.goal } else { Option<f32>.None }
+                let anchor = if mods.shift { g.edit.anchor } else { to }
+                let focus = g.focus
+                g.select(focus, anchor, to)
+                g.edit.goal = goal
+            } else {
+                changed = g.edit_key(mut text, t, key, mods, multiline, enter)
+            }
+        }
+        .None | .Move | .Down { .. } | .Up { .. } | .Leave | .Wheel { .. } | .Pinch(_) => {}
+    }
+    g.event = event
+    changed
+}
+
+fn Gui.edit_key(mut g: Gui, mut text: str, t: Galley, key: ui.KeyIn, mods: ui.Mods, multiline: bool, enter: bool) -> bool needs { Mac } {
+    let at = g.edit.head
+    let row = t.row_of(at)
+    let (a, b) = g.edit.range()
+    let plain = !mods.cmd && !mods.ctrl
+    match key {
+        .Space => {
+            if !plain { g.used = false } else { g.insert(mut text, " ") }
+            plain
+        }
+        .Enter => {
+            if !enter || !plain {
+                g.used = false
+                return false
+            }
+            g.insert(mut text, "\n")
+            true
+        }
+        .Backspace => g.erase(mut text, if mods.cmd { t.rows[row].start } else if mods.opt || mods.ctrl { word_left(text, at) } else { left(text, at) })
+        .Delete => g.erase(mut text, if mods.cmd { t.row_end(row) } else if mods.opt { word_right(text, at) } else { right(text, at) })
+        .Char { ch } => {
+            let c = std.text.lower_char(std.text.Char(ch))
+            if mods.ctrl && !mods.cmd {
+                if c == 'h' { return g.erase(mut text, left(text, at)) }
+                if c == 'd' { return g.erase(mut text, right(text, at)) }
+                if c == 'k' { return g.erase(mut text, t.row_end(row)) }
+                if c == 'u' { return g.erase(mut text, t.rows[row].start) }
+                if c == 'w' { return g.erase(mut text, word_left(text, at)) }
+            }
+            if mods.cmd && !mods.opt && !mods.ctrl {
+                if c == 'a' {
+                    let focus = g.focus
+                    g.select(focus, 0, text.len())
+                    return false
+                }
+                if c == 'c' || c == 'x' {
+                    if a == b { return false }
+                    copy_text(text[a..b].clone())
+                    if c == 'c' { return false }
+                    g.insert(mut text, "")
+                    return true
+                }
+                if c == 'v' {
+                    let pasted = (g.board.clone() ?? clipboard_text() ?? "").replace("\r\n", "\n").replace("\r", "\n")
+                    g.insert(mut text, if multiline { pasted } else { pasted.replace("\n", " ") })
+                    return !pasted.is_empty()
+                }
+            }
+            g.used = false
+            false
+        }
+        .Tab => {
+            if !enter || !plain || mods.shift {
+                g.used = false
+                return false
+            }
+            g.insert(mut text, "\t")
+            true
+        }
+        .Escape | .Insert | .Home | .End | .PageUp | .PageDown | .Left | .Right | .Up | .Down | .F { .. } | .Hotkey { .. } => {
+            g.used = false
+            false
+        }
+    }
+}
+
+/// Moves the caret or the selection with the pointer.
+pub fn Gui.point_into(mut g: Gui, id: u64, r: Response, text: str, t: Galley, x: f32, y: f32) {
+    if r.hovered || r.down { g.cursor = .Text }
+    if !r.pressed && !(r.down && g.focus == id) { return }
+    let at = t.at(g.x - x, g.y - y)
+    if r.pressed {
+        if g.clicks == 2 && !text.is_empty() {
+            let from = if at < text.len() && is_word(text.byte(at)) { word_left(text, right(text, at)) } else { word_left(text, at) }
+            g.select(id, from, word_right(text, from))
+        } else if g.clicks > 2 {
+            g.select(id, 0, text.len())
+        } else {
+            g.select(id, if g.mods.shift && g.focus == id { g.edit.anchor } else { at }, at)
+        }
+    } else if g.clicks < 2 && g.moved_far && g.event is .Move {
+        let anchor = g.edit.anchor
+        g.select(id, anchor, at)
+    }
+}
+
+/// Draws the selection of the focused text. Call it before the text.
+pub fn Gui.selection(mut g: Gui, t: Galley, x: f32, y: f32) {
+    let (a, b) = g.edit.range()
+    if a == b { return }
+    for i in t.row_of(a)..=t.row_of(b) {
+        let from = t.x_in(i, a)
+        let r = t.rows[i]
+        let to = if b > r.end { r.width + 5.0 } else { t.x_in(i, b) }
+        if a > r.end { continue }
+        g.fill(ui.Rect.new(x + from, y + i.to_f32() * t.job.line, to - from, t.job.line), g.c.selection, 0.0)
+    }
+}
+
+/// Draws the caret of the focused text, and any text still being composed.
+pub fn Gui.draw_caret(mut g: Gui, t: Galley, x: f32, y: f32, face: Face) needs { Mac } {
+    let (cx, cy) = t.caret(g.edit.head)
+    let line = t.job.line
+    let at = ui.Rect.new(x + cx, y + cy, 1.5, line)
+    g.caret = .Some(at)
+    if !g.edit.composing.is_empty() {
+        let typed = g.edit.composing.clone()
+        let w = g.width(typed, face)
+        g.fill(ui.Rect.new(at.x, at.y, w, line), g.c.surface, 0.0)
+        g.fill(ui.Rect.new(at.x, at.y + line - 2.0, w, 1.0), g.c.mint, 0.0)
+        g.put(at.x, at.y + line / 2.0, w + 2.0, typed, face, g.c.text)
+        g.fill(ui.Rect.new(at.x + w, at.y, 1.5, line), g.c.mint, 0.0)
+        return
+    }
+    if !g.active_window { return }
+    let phase = g.now - g.edit.moved
+    let beat = (phase * 2.0).floor()
+    let next = g.edit.moved + (beat + 1.0) / 2.0
+    g.wake(next)
+    if beat.to_u64() % 2 == 0 { g.fill(ui.Rect.new(at.x - 0.75, at.y + 1.0, 1.5, line - 2.0), g.c.mint, 0.0) }
+}
+
+/// How a single-line field looks.
+pub struct Field {
+    pub face: Face = Face { size: 16.0 },
+    pub hint: str = "",
+    pub secret: bool = false,
+    pub color: Option<ui.Color> = .None,
+}
+
+pub struct FieldOut { pub changed: bool, pub focused: bool, pub lost: bool, pub gained: bool }
+
+/// A single-line text field without a frame. The text scrolls to keep the caret in sight.
+pub fn Gui.field(mut g: Gui, id: u64, rect: ui.Rect, mut text: str, look: Field) -> FieldOut needs { Mac } {
+    let had = g.focus == id
+    let r = g.sense(id, rect, true, true)
+    let color = look.color ?? g.c.text
+    let format = Format { face: look.face, color }
+    let line = std.num.min(rect.h, g.tall(look.face))
+    let shown = field_text(text, look.secret)
+    let t = g.layout(Job.plain(shown, format, line), 1000000.0)
+    let changed = false
+    if had {
+        let before = text.clone()
+        let head = g.edit.head
+        if g.key(letter('z'), CMD) {
+            changed = g.step_back(mut text, false)
+        } else if g.key(letter('z'), ui.Mods { cmd: true, shift: true }) {
+            changed = g.step_back(mut text, true)
+        } else if !look.secret || !(g.event is .Key { key: .Char { ch: 'c' }, .. }) {
+            changed = g.type_into(mut text, t, false, false)
+            if changed {
+                g.edit.undo.push((before, head))
+                g.edit.redo = []
+            }
+        }
+        if changed { t = g.layout(Job.plain(field_text(text, look.secret), format, line), 1000000.0) }
+    }
+    let y = rect.y + (rect.h - line) / 2.0
+    let shift: f32 = 0.0
+    if g.focus == id {
+        let cx = t.caret(std.num.min(g.edit.head, t.job.text.len())).0
+        let was = g.scrolls.get_cloned(id) ?? 0.0
+        shift = std.num.clamp(was, std.num.max(cx - rect.w + 2.0, 0.0), std.num.max(cx, 0.0))
+        g.scrolls.insert(id, shift)
+    }
+    let x = rect.x - shift
+    g.point_into(id, r, t.job.text.clone(), t, x, y)
+    let focused = g.focus == id
+    g.clipped(rect) { mut g =>
+        if focused { g.selection(t, x, y) }
+        if text.is_empty() && (!focused || g.edit.composing.is_empty()) { g.text_to(rect.x, rect.y + rect.h / 2.0, rect.right(), look.hint, look.face, g.c.dim) }
+        g.galley(x, y, t)
+        if focused { g.draw_caret(t, x, y, look.face) }
+    }
+    g.keep(t)
+    // A press elsewhere ends the edit, but only after every other widget had its turn.
+    if focused && g.event is .Down { .. } && !holds(rect, g.x, g.y) { g.blur() }
+    FieldOut { changed, focused: g.focus == id, lost: had && g.focus != id, gained: !had && g.focus == id }
+}
+
+/// Plain text of many lines with its own history. Returns its height, and whether it changed.
+pub fn Gui.area(mut g: Gui, id: u64, x: f32, y: f32, w: f32, mut text: str, face: Face, line: f32) -> (f32, bool) needs { Mac } {
+    let format = Format { face, color: g.c.text }
+    let t = g.layout(Job.plain(text, format, line), w)
+    let r = g.sense(id, ui.Rect.new(x, y, w, std.num.max(t.height, line * 25.0)), true, true)
+    let changed = false
+    if g.focus == id {
+        let before = text.clone()
+        let head = g.edit.head
+        let calm = g.now - g.edit.typed > 0.65
+        if g.key(letter('z'), CMD) {
+            changed = g.step_back(mut text, false)
+        } else if g.key(letter('z'), ui.Mods { cmd: true, shift: true }) {
+            changed = g.step_back(mut text, true)
+        } else {
+            changed = g.type_into(mut text, t, true, true)
+            if changed {
+                if calm || g.edit.undo.is_empty() { g.edit.undo.push((before, head)) }
+                if g.edit.undo.len() > 100 { let _ = g.edit.undo.remove(0) ?? ("", 0) }
+                g.edit.redo = []
+                let now = g.now
+                g.edit.typed = now
+            }
+        }
+        if changed { t = g.layout(Job.plain(text, format, line), w) }
+        if g.edit.head != head || changed {
+            let at = t.caret(g.edit.head)
+            g.show(ui.Rect.new(x, y + at.1 - 6.0, 2.0, line + 12.0), false)
+        }
+    }
+    g.point_into(id, r, text, t, x, y)
+    if g.focus == id { g.selection(t, x, y) }
+    g.galley(x, y, t)
+    if g.focus == id { g.draw_caret(t, x, y, face) }
+    let height = t.height
+    g.keep(t)
+    (height, changed)
+}
+
+fn field_text(text: str, secret: bool) -> str { if secret { std.text.repeat("*", text.len()) } else { text.clone() } }
+
+fn Gui.step_back(mut g: Gui, mut text: str, forward: bool) -> bool {
+    let last: Option<(str, u64)> = if forward { try g.edit.redo.pop() } else { try g.edit.undo.pop() }
+    if last is .None { return false }
+    let from = last ?? ("", 0)
+    let now = (text.clone(), g.edit.head)
+    if forward { g.edit.undo.push(now) } else { g.edit.redo.push(now) }
+    text = from.0
+    g.edit.anchor = from.1
+    g.edit.head = from.1
+    true
+}

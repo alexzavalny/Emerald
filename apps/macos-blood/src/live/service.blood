@@ -1,0 +1,163 @@
+/// Fetches live cards and keeps them on disk. Call it only from background workers.
+namespace emerald.live
+
+pub struct Hit { pub id: str, pub title: str, pub subtitle: str }
+
+pub enum Card {
+    Movie { movie: Movie }
+    Player { player: Player }
+    Standing { standing: Standing }
+}
+
+pub struct Service {
+    pub dir: str,
+    /// The OMDb key.
+    pub key: str = "",
+    /// The address of the Chess-Results API.
+    pub chess_api: str = "",
+}
+
+const RATE_LIMIT: str = "Request limit reached."
+const DAY: u64 = 86400
+
+fn trouble(message: str) -> emerald.core.Fail { emerald.core.Fail { message: message.clone() } }
+
+/// Chess sites list players as "Last, First".
+pub fn display_name(name: str) -> str {
+    let parts = emerald.core.cut(name, ",") ?? return name.trim()
+    "${parts.1.trim()} ${parts.0.trim()}".trim()
+}
+
+/// IDs may hold a slash. `Cache.trim` turns the dash back to validate the name.
+fn card_file(id: str, ext: str) -> str { "${id.replace("/", "-")}.${ext}" }
+
+/// A copy for a background worker.
+pub fn Service.for_worker(s: Service) -> Service { Service { dir: s.dir.clone(), key: s.key.clone(), chess_api: s.chess_api.clone() } }
+
+pub fn Service.configured(s: Service) -> bool { !s.key.is_empty() }
+
+fn Service.cache(s: Service, provider: emerald.core.Provider) -> Cache {
+    Cache { dir: "${s.dir}/${provider.scheme()}", provider }
+}
+
+/// Never puts the address in an error, because it can hold a key.
+fn fetch(base: str, params: [(str, str)], limit: u64) -> Vec<u8> needs { emerald.Mac } fails { emerald.core.Fail } {
+    let url = base.clone()
+    for i in 0..params.len() {
+        url.push(if i == 0 { "?" } else { "&" })
+        std.url.push_query(mut url, params[i].0, params[i].1)
+    }
+    // push_query may add its own separator.
+    url = url.replace("?&", "?").replace("&&", "&")
+    let size: u64 = 0
+    let status = emerald.Mac.http(std.bytes.of_str(url), b"User-Agent: Emerald/0.1 (macOS notes)", [], 12, mut size)
+    match status {
+        200 => {}
+        0 | 1 => fail trouble("Offline or service unavailable.")
+        404 => fail trouble("No matching record found.")
+        429 => fail trouble(RATE_LIMIT)
+        _ => fail trouble(if (status == 401 || status == 403) && base.starts_with("https://www.omdbapi.com/") { "Check your OMDb key in Settings." } else { "Service unavailable." })
+    }
+    if size > limit { fail trouble("Response too large.") }
+    emerald.taken(size)
+}
+
+pub fn Service.search(s: Service, gate: std.sync.Mutex<u64>, provider: emerald.core.Provider, query: str) -> Vec<Hit> needs { emerald.Mac, std.sys.Fs, std.sys.Clock } fails { emerald.core.Fail } {
+    match provider {
+        .Imdb => s.search_movies(query)?
+        .Fide => s.search_players(gate, query)?
+        .ChessResults => s.search_results(query)?
+    }
+}
+
+fn parse_card(provider: emerald.core.Provider, bytes: [u8], id: str) -> Card fails { emerald.core.Fail } {
+    match provider {
+        .Imdb => Card.Movie { movie: parse_movie(bytes, id)? }
+        .Fide => Card.Player { player: parse_player(bytes, id)? }
+        .ChessResults => Card.Standing { standing: parse_standing(bytes, id)? }
+    }
+}
+
+/// Publishes the cached card, if any, before a slow refresh, also when offline.
+/// `gate` holds the time before which Lichess may not be asked again. `publish` gets the card and the seconds it stays fresh.
+pub fn Service.resolve(s: Service, gate: std.sync.Mutex<u64>, provider: emerald.core.Provider, id: str, force: bool, publish: |move Card, u64| -> () from { publish }) needs { emerald.Mac, std.sys.Fs, std.sys.Clock } fails { emerald.core.Fail } {
+    if !provider.valid(id) { fail trouble("Invalid reference.") }
+    let cache = s.cache(provider)
+    let ttl = match provider {
+        .Imdb => 7 * DAY
+        .Fide => DAY
+        // Results change between rounds. The API keeps its own cache for finished events.
+        .ChessResults => 3600
+    }
+    let name = card_file(id, "json")
+    if cache.read(name) is .Some(old) {
+        let card: Option<Card> = try parse_card(provider, old.0, id)
+        if card is .Some(_) {
+            publish(card ?? return, if old.1 < ttl { ttl - old.1 } else { 0 })
+            if !force && old.1 < ttl { return }
+        }
+    }
+    let bytes = match provider {
+        .Imdb => s.omdb("i", id)?
+        .Fide => player_json(gate, id)?
+        .ChessResults => s.standing_json(id, force)?
+    }
+    let card = parse_card(provider, bytes, id)?
+    cache.write(name, bytes)
+    publish(card, ttl)
+}
+
+fn is_picture(bytes: [u8]) -> bool {
+    std.bytes.starts_with(bytes, [0xff, 0xd8]) || std.bytes.starts_with(bytes, [0x89, 0x50, 0x4e, 0x47])
+        || (bytes.len >= 12 && std.bytes.eq(bytes[8..12], b"WEBP"))
+}
+
+/// `force` skips a fresh cached picture, but still falls back to it if the download fails.
+pub fn Service.artwork(s: Service, provider: emerald.core.Provider, id: str, url: str, force: bool) -> Option<Vec<u8>> needs { emerald.Mac, std.sys.Fs, std.sys.Clock } {
+    let kind = match provider {
+        .Imdb => ("https://m.media-amazon.com/images/", "jpg")
+        .Fide => ("https://image.lichess.org/display?", "webp")
+        .ChessResults => return .None
+    }
+    if !provider.valid(id) || !url.starts_with(kind.0) { return .None }
+    let cache = s.cache(provider)
+    let name = card_file(id, kind.1)
+    let cached = cache.read(name)
+    if !force && cached is .Some(old) && old.1 < 30 * DAY { return .Some(old.0.clone()) }
+    if provider == .Fide || s.configured() {
+        let bytes = fetch(url, [], 4 << 20) ?? Vec.new<u8>()
+        if is_picture(bytes) {
+            cache.write(name, bytes)
+            return .Some(bytes)
+        }
+    }
+    if cached is .Some(old) { .Some(old.0.clone()) } else { .None }
+}
+
+test "a cached card survives a failed refresh" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, emerald.Mac } {
+        let s = Service { dir: "/cache" }
+        let gate = std.sync.Mutex.new<u64>(0)
+        let cache = s.cache(.Imdb)
+        cache.write("tt0133093.json", b"{\"Title\":\"The Matrix\",\"imdbID\":\"tt0133093\",\"Year\":\"1999\",\"Actors\":\"N/A\"}")
+        for force in [false, true] {
+            let seen: Vec<str> = []
+            let done = try {
+                s.resolve(gate, .Imdb, "tt0133093", force, |move card, _| {
+                    if card is .Movie { movie } && movie.actors.is_empty() { seen.push(movie.title.clone()) }
+                })?
+                true
+            } catch { emerald.core.Fail { .. } => false }
+            assert seen.len() == 1 && seen[0] == "The Matrix"
+            assert done == !force
+        }
+        cache.write("tt0133093.jpg", b"poster")
+        for force in [false, true] {
+            let art = s.artwork(.Imdb, "tt0133093", "https://m.media-amazon.com/images/poster.jpg", force) ?? Vec.new<u8>()
+            assert std.bytes.eq(art, b"poster")
+        }
+        let refused = try { s.resolve(gate, .Imdb, "../secret", false, |move _card, _| {})?; false } catch { emerald.core.Fail { .. } => true }
+        assert refused
+        let _ = std.sync.Mutex.into_inner(gate)
+    }
+}

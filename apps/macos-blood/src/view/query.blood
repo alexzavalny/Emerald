@@ -1,0 +1,386 @@
+/// Saved queries: a table of notes with filters, sorting and editable properties.
+namespace emerald
+
+pub struct Query {
+    pub path: str,
+    original: str,
+    view: emerald.core.View,
+    draft: Option<Cell> = .None,
+    new_name: str = "",
+    new_column: str = "",
+}
+
+struct Cell { path: str, key: str, original: str, input: str, first: bool = true }
+
+fn App.create_query(mut a: App) needs { std.sys.Fs } fails { emerald.core.Fail } {
+    let path = file_path(a.query, ".query")?
+    let columns = a.idx.keys()
+    columns.truncate(5)
+    let raw = std.json.encode_pretty(emerald.core.View { columns })
+    emerald.core.create(a.prefs.root, path, std.bytes.of_str(raw))?
+    emerald.core.add_path(mut a.idx.queries, path)
+    a.open_query(path)
+}
+
+fn read_query(root: str, path: str) -> Query needs { std.sys.Fs } fails { emerald.core.Fail } {
+    let original = read_note(root, path)?
+    let view = (try std.json.decode<emerald.core.View>(original)).ok() ?? fail emerald.core.Fail { message: "This is not a saved query." }
+    for k in view.columns { if !emerald.core.valid_key(k) { fail emerald.core.Fail { message: "Invalid column name" } } }
+    Query { path: path.clone(), original, view }
+}
+
+fn App.open_query(mut a: App, path: str) needs { std.sys.Fs } {
+    if !a.save() { return }
+    try {
+        a.active_query = .Some(read_query(a.prefs.root, path)?)
+        a.graph = false
+        a.active_image = .None
+    } catch {
+        emerald.core.Fail { message, .. } => a.error = "Cannot open ${path}. ${message}"
+    }
+}
+
+fn App.rename_query(mut a: App, to: str) {
+    let query = std.mem.replace(mut a.active_query, .None)
+    if move query is .Some(q) {
+        q.path = to.clone()
+        a.active_query = .Some(q)
+    }
+}
+
+fn App.write_cell(mut a: App, cell: Cell) needs { std.sys.Fs } fails { emerald.core.Fail } {
+    let parts = emerald.core.Properties.split(cell.original)
+    let props = parts.0.clone()
+    if props.locked || !emerald.core.valid_key(cell.key) { fail emerald.core.Fail { message: "Edit these properties in source view." } }
+    if (props.get(cell.key) ?? "") == cell.input { return }
+    let crlf = cell.original.contains("\r\n")
+    props.set(cell.key, .Some(cell.input.clone()), crlf)
+    let updated = props.join(cell.original[parts.1..], crlf)
+    emerald.core.replace(emerald.core.checked(a.prefs.root, cell.path)?, std.bytes.of_str(updated), .Some(cell.original.clone()))?
+    a.drop_scan()
+    a.idx.insert(cell.path, updated)
+    if a.prefs.current == cell.path {
+        a.editor.doc.properties = props
+        if a.editor.source.is_some() { a.editor.source = .Some(updated.clone()) }
+        a.original = updated
+    } else {
+        let _ = a.unpark(cell.path)
+    }
+    a.connections()
+}
+
+/// Writes the property that is being edited, if any.
+fn App.commit_cell(mut a: App) needs { std.sys.Fs } {
+    let query = std.mem.replace(mut a.active_query, .None)
+    if move query is .Some(q) {
+        let draft = std.mem.replace(mut q.draft, .None)
+        if draft is .Some(cell) { a.try_cell(cell) }
+        a.active_query = .Some(q)
+    }
+}
+
+fn App.try_cell(mut a: App, cell: Cell) needs { std.sys.Fs } {
+    try { a.write_cell(cell)? } catch { emerald.core.Fail { message, .. } => a.error = message }
+}
+
+/// What a run of the query view asks for.
+struct Asked { open: Option<str> = .None, next: Option<Cell> = .None, commit: bool = false, visible: bool = false }
+
+fn App.show_query(mut a: App, mut g: Gui, r: ui.Rect) needs { Mac, std.sys.Fs } {
+    let query = std.mem.replace(mut a.active_query, .None)
+    let q = move query ?? return
+    let before = q.view.clone()
+    let ask = Asked {}
+    g.text_to(r.x, r.y + 19.0, r.right() - 130.0, emerald.core.title(q.path).to_owned(), bold(30.0), g.c.text)
+    let w = g.width("+ New note", font(14.0)) + 20.0
+    let new = g.secondary(id("new row"), r.right() - w, r.y + 3.0, 32.0, "+ New note", 14.0)
+    let menu = id("new row menu")
+    if new.clicked {
+        g.toggle(menu, r.right() - 300.0, r.y + 39.0)
+        let end = q.new_name.len()
+        if g.is_open(menu) { g.select(id("new row name"), 0, end) }
+    }
+    g.dropdown(menu, 276.0, 94.0, 12.0) { mut g, area =>
+        let enter = g.focus == id("new row name") && g.key(.Enter, NONE)
+        let _ = g.input(id("new row name"), ui.Rect.new(area.x, area.y, area.w, 48.0), mut q.new_name, Field { hint: "Note name" })
+        if g.primary(id("create row"), ui.Rect.new(area.x, area.y + 58.0, area.w, 36.0), "Create", g.c.mint).clicked || enter {
+            if a.create_row(q) is .Some(path) {
+                q.new_name = ""
+                // A filter could hide the new note, so open it.
+                if !q.view.filters().is_empty() { ask.open = .Some(path) }
+                g.close()
+            }
+        }
+    }
+    let keys = a.idx.keys()
+    for c in q.view.columns { if !keys.contains(c) { keys.push(c.clone()) } }
+    let rows = q.view.rows(a.idx)
+    let y = query_bar(mut g, r, r.y + 52.0, mut q, keys, a.idx.folders, rows.len())
+    a.query_table(mut g, ui.Rect.new(r.x, y + 18.0, r.w, std.num.max(r.bottom() - y - 18.0, 0.0)), mut q, rows, mut ask)
+    if ask.commit || !ask.visible || ask.next.is_some() || ask.open.is_some() {
+        let draft = std.mem.replace(mut q.draft, .None)
+        if draft is .Some(cell) { a.try_cell(cell) }
+    }
+    let next = std.mem.replace(mut ask.next, .None)
+    if next.is_some() {
+        q.draft = next
+        g.redo = true
+    }
+    if before != q.view {
+        let raw = std.json.encode_pretty(q.view)
+        try {
+            emerald.core.replace(emerald.core.checked(a.prefs.root, q.path)?, std.bytes.of_str(raw), .Some(q.original.clone()))?
+            q.original = raw
+        } catch {
+            emerald.core.Fail { message, .. } => {
+                q.view = before
+                a.error = "Could not save query. ${message}"
+            }
+        }
+        g.redo = true
+    }
+    a.active_query = .Some(q)
+    if ask.open is .Some(path) { let _ = a.open(path, true) }
+}
+
+fn App.create_row(mut a: App, q: Query) -> Option<str> needs { std.sys.Fs } {
+    try {
+        let path = emerald.core.note_path(q.new_name)?
+        if !q.view.folder.is_empty() { path = "${q.view.folder}/${path}" }
+        emerald.core.create(a.prefs.root, path, b"")?
+        a.idx.insert(path, "")
+        a.drop_scan()
+        a.rebuild()
+        a.error = ""
+        .Some(path)
+    } catch {
+        emerald.core.Fail { message, .. } => {
+            a.error = message
+            .None
+        }
+    }
+}
+
+/// A flowing row of controls that wraps.
+struct Flow { left: f32, right: f32, x: f32, y: f32 }
+
+fn Flow.take(mut f: Flow, w: f32) -> ui.Rect {
+    if f.x + w > f.right && f.x > f.left {
+        f.x = f.left
+        f.y += 40.0
+    }
+    let r = ui.Rect.new(f.x, f.y, w, 32.0)
+    f.x += w + 8.0
+    r
+}
+
+/// A framed button that opens a list. Returns the choice.
+fn combo(mut g: Gui, key: u64, r: ui.Rect, label: str, labels: Vec<str>, chosen: Option<u64>, framed: bool) -> Option<u64> needs { Mac } {
+    let res = g.click(key, r)
+    g.name(res, label)
+    if framed { g.boxed(r, if res.hovered { g.c.hover } else { g.c.surface }, 8.0, 1.0, g.c.line) }
+    let cy = r.y + r.h / 2.0
+    g.text_to(r.x + 10.0, cy, r.right() - 24.0, label, font(14.0), if res.hovered { g.c.text } else { g.c.body })
+    g.icon(r.right() - 14.0, cy, 13.0, g.c.muted, "down")
+    let list = sub(key, 1)
+    if res.clicked { g.toggle(list, r.x, r.bottom() + 4.0) }
+    g.choices(list, std.num.max(r.w, 190.0), "", labels, chosen)
+}
+
+/// The folder, filters and columns. Returns the bottom.
+fn query_bar(mut g: Gui, r: ui.Rect, top: f32, mut q: Query, keys: Vec<str>, folders: Vec<str>, count: u64) -> f32 needs { Mac } {
+    let flow = Flow { left: r.x, right: r.right(), x: r.x, y: top }
+    let label = if q.view.folder.is_empty() { "All folders" } else { q.view.folder.clone() }
+    let places: Vec<str> = ["All folders"]
+    for f in folders { places.push(f.clone()) }
+    let w = std.num.clamp(g.width(label, font(14.0)) + 38.0, 116.0, 260.0)
+    let chosen = if q.view.folder.is_empty() { Option<u64>.Some(0) } else { places.find_index { p => p == q.view.folder } }
+    if combo(mut g, id("folder"), flow.take(w), label, places, chosen, true) is .Some(i) { q.view.folder = if i == 0 { "" } else { places[i].clone() } }
+    filters(mut g, mut flow, mut q.view, keys)
+    let add = g.width("+ Filter", font(14.0)) + 20.0
+    let spot = flow.take(add)
+    if g.secondary(id("add filter"), spot.x, spot.y, 32.0, "+ Filter", 14.0).clicked { q.view.more.push([emerald.core.ANY.clone(), ""]) }
+    spot = flow.take(g.width("Columns", font(14.0)) + 20.0)
+    let menu = id("columns menu")
+    if g.secondary(id("columns"), spot.x, spot.y, 32.0, "Columns", 14.0).clicked { g.toggle(menu, spot.x, spot.bottom() + 4.0) }
+    columns_menu(mut g, menu, mut q, keys)
+    let notes = "${count} ${if count == 1 { "note" } else { "notes" }}"
+    let place = flow.take(g.width(notes, font(14.0)) + 4.0)
+    let _ = g.text(place.x + 4.0, place.y + 16.0, notes, font(14.0), g.c.muted)
+    flow.y + 32.0
+}
+
+fn filters(mut g: Gui, mut flow: Flow, mut v: emerald.core.View, keys: Vec<str>) needs { Mac } {
+    let extra = !v.more.is_empty()
+    let names: Vec<str> = ["Name", "Any property"]
+    for k in keys { names.push(k.clone()) }
+    let remove: Option<u64> = .None
+    for i in 0..v.more.len() + 1 {
+        let key = if i == 0 { v.filter.clone() } else { v.more[i - 1][0].clone() }
+        let text = if i == 0 { v.contains.clone() } else { v.more[i - 1][1].clone() }
+        // A fixed box keeps the field picker and its text together when the row wraps.
+        let r = flow.take(320.0)
+        g.boxed(r, g.c.side, 8.0, 1.0, g.c.line)
+        let chosen: u64 = if key.is_empty() { 0 } else if key == emerald.core.ANY { 1 } else { (keys.find_index { k => k == key } ?? 0) + 2 }
+        if combo(mut g, id("filter", i), ui.Rect.new(r.x, r.y, 117.0, r.h), if chosen > 1 { key } else { names[chosen] }, names, .Some(chosen), false) is .Some(n) {
+            key = if n == 0 { "" } else if n == 1 { emerald.core.ANY.clone() } else { names[n].clone() }
+        }
+        g.line((r.x + 118.0, r.y), (r.x + 118.0, r.bottom()), g.c.line)
+        let _ = g.field(id("contains", i), ui.Rect.new(r.x + 128.0, r.y, r.w - 160.0, r.h), mut text, Field { face: font(14.0), hint: "Contains…" })
+        if (extra || !text.is_empty()) && g.tool(id("remove filter", i), r.right() - 17.0, r.y + 16.0, "close", if extra { "Remove filter" } else { "Clear filter" }, g.c.muted).clicked { remove = .Some(i) }
+        if i == 0 {
+            v.filter = key
+            v.contains = text
+        } else {
+            v.more[i - 1] = [key, text]
+        }
+    }
+    let gone = remove ?? return
+    if !extra {
+        v.contains = ""
+        return
+    }
+    if gone == 0 {
+        v.filter = v.more[0][0].clone()
+        v.contains = v.more[0][1].clone()
+    }
+    let _ = (try v.more.remove(if gone == 0 { 0 } else { gone - 1 })).ok()
+    // The fields moved up, so the caret would be in another filter.
+    g.blur()
+}
+
+fn columns_menu(mut g: Gui, menu: u64, mut q: Query, keys: Vec<str>) needs { Mac } {
+    let name = q.new_column.trim()
+    let issue = name_issue(name, q.view.columns.contains(name))
+    let high = keys.len().to_f32() * 28.0
+    let list = std.num.min(high, 300.0)
+    let gap: f32 = if keys.is_empty() { 0.0 } else { 13.0 }
+    g.dropdown(menu, 276.0, list + gap + 36.0 + (if issue.is_empty() { 0.0 } else { 42.0 }), 12.0) { mut g, r =>
+        g.scroll(id("column list"), ui.Rect.new(r.x, r.y, r.w, list)) { mut g, top =>
+            for i in 0..keys.len() {
+                let line = ui.Rect.new(r.x, top + i.to_f32() * 28.0, r.w - g.gutter(id("column list")), 28.0)
+                if !g.visible(line) { continue }
+                let on = q.view.columns.contains(keys[i])
+                let res = g.click(id("column", i), line)
+                g.name(res, keys[i])
+                g.boxed(around(r.x + 9.0, line.y + 14.0, 16.0, 16.0), if on { g.c.mint } else { ui.Color.clear() }, 4.0, 1.4, if on || res.hovered { g.c.mint } else { g.c.dim })
+                if on { g.icon(r.x + 9.0, line.y + 14.0, 14.0, g.c.side, "check") }
+                g.text_to(r.x + 27.0, line.y + 14.0, line.right(), keys[i], font(15.0), if res.hovered { g.c.text } else { g.c.body })
+                if !res.clicked { continue }
+                if on {
+                    q.view.columns.retain { c => c != keys[i] }
+                    if q.view.sort == keys[i] {
+                        q.view.sort = ""
+                        q.view.descending = false
+                    }
+                } else {
+                    q.view.columns.push(keys[i].clone())
+                }
+            }
+            top + high
+        }
+        let y = r.y + list + gap
+        if gap > 0.0 { g.line((r.x, y - 6.5), (r.right(), y - 6.5), g.c.line) }
+        let field = ui.Rect.new(r.x, y, r.w - 68.0, 36.0)
+        g.fill(field, g.c.bg, 6.0)
+        let enabled = !name.is_empty() && issue.is_empty()
+        let enter = enabled && g.focus == id("new column") && g.key(.Enter, NONE)
+        let _ = g.field(id("new column"), inset(field, 10.0, 0.0), mut q.new_column, Field { face: font(15.0), hint: "New property" })
+        if g.add_button(id("add column"), ui.Rect.new(r.right() - 60.0, y, 60.0, 36.0), enabled) || enter {
+            q.view.columns.push(name.clone())
+            q.new_column = ""
+            g.close()
+            g.blur()
+        }
+        if !issue.is_empty() { let _ = g.paragraph(r.x, y + 42.0, r.w, issue, font(13.0), g.c.gold) }
+    }
+}
+
+fn App.query_table(mut a: App, mut g: Gui, r: ui.Rect, mut q: Query, rows: Vec<str>, mut ask: Asked) needs { Mac } {
+    // Stretch the columns to fill the pane. Scroll sideways once they no longer fit.
+    let base = 260.0 + q.view.columns.len().to_f32() * 175.0
+    let k = std.num.max((r.w - 1.0) / base, 1.0)
+    let name_w = 260.0 * k
+    let column = 175.0 * k
+    g.scroll_across(id("across ${q.path}"), r, base * k) { mut g, left =>
+        let heads: Vec<str> = [""]
+        for c in q.view.columns { heads.push(c.clone()) }
+        let x = left
+        for i in 0..heads.len() {
+            let w = if i == 0 { name_w } else { column }
+            let cell = ui.Rect.new(x, r.y, w, 32.0)
+            let label = if i == 0 { "Name" } else { heads[i].clone() }
+            let sorted = q.view.sort == heads[i]
+            let res = g.click(id("head", i), cell)
+            g.name(res, "Sort by ${label}")
+            g.text_to(x + 10.0, r.y + 16.0, cell.right() - 4.0, "${label}${if !sorted { "" } else if q.view.descending { "  ↓" } else { "  ↑" }}", bold(13.0), if sorted { g.c.mint } else if res.hovered { g.c.text } else { g.c.muted })
+            if res.clicked { q.view.toggle(heads[i]) }
+            x += w
+        }
+        g.line((left, r.y + 32.5), (left + base * k, r.y + 32.5), g.c.line)
+        if rows.is_empty() { let _ = g.text(left, r.y + 67.0, "No matching notes. Adjust the filter or create a note.", font(16.0), g.c.muted) }
+        let view = ui.Rect.new(left, r.y + 33.0, base * k, std.num.max(r.h - 33.0, 0.0))
+        g.scroll(id("rows ${q.path}"), view) { mut g, top =>
+            for i in 0..rows.len() {
+                let line = ui.Rect.new(left, top + i.to_f32() * 38.0, base * k - g.gutter(id("rows ${q.path}")), 38.0)
+                if g.visible(line) { a.query_row(mut g, line, name_w, column, mut q, rows[i], mut ask) }
+            }
+            top + rows.len().to_f32() * 38.0
+        }
+    }
+}
+
+fn App.query_row(a: App, mut g: Gui, line: ui.Rect, name_w: f32, column: f32, mut q: Query, path: str, mut ask: Asked) needs { Mac } {
+    if g.over(line) { g.fill(line, g.c.hover, 4.0) }
+    g.line((line.x, line.bottom()), (line.right(), line.bottom()), g.c.line)
+    let cy = line.y + 19.0
+    let res = g.click(id("open ${path}"), ui.Rect.new(line.x, line.y, name_w, line.h))
+    g.name(res, "Open note")
+    g.hint(res, path)
+    g.icon(line.x + 18.0, cy, 16.0, if res.hovered { g.c.mint } else { g.c.dim }, "file")
+    g.text_to(line.x + 34.0, cy, line.x + name_w - 4.0, emerald.core.title(path).to_owned(), font(16.0), if res.hovered { g.c.mint } else { g.c.text })
+    if res.clicked { ask.open = .Some(path.clone()) }
+    let note = a.idx.note(path) ?? return
+    for i in 0..q.view.columns.len() {
+        let key = q.view.columns[i].clone()
+        let r = ui.Rect.new(line.x + name_w + i.to_f32() * column, line.y, column, line.h)
+        let value = emerald.core.value(note, key).to_owned()
+        let cell = id("cell ${path}\n${key}")
+        let editing = if q.draft is .Some(d) { d.path == path && d.key == key } else { false }
+        if editing {
+            ask.visible = true
+            edit_cell(mut g, cell, r, mut q, mut ask)
+        } else if note.properties.locked {
+            let _ = g.text(r.x + 10.0, cy, "—", font(15.0), g.c.dim)
+            let over = g.sense(cell, r, true, false)
+            g.hint(over, "Edit complex YAML in source view")
+        } else {
+            let res = g.click(cell, r)
+            g.name(res, "Edit property")
+            if res.hovered { g.outline(inset(r, 2.0, 2.0), g.c.shade(0x414852, 0xb3bdc7), 4.0, 1.0) }
+            g.text_to(r.x + 10.0, cy, r.right() - 4.0, if value.is_empty() { "—" } else { value }, font(15.0), if value.is_empty() { g.c.dim } else { g.c.body })
+            if res.clicked { ask.next = .Some(Cell { path: path.clone(), key, original: note.text.clone(), input: value }) }
+        }
+    }
+}
+
+fn edit_cell(mut g: Gui, key: u64, r: ui.Rect, mut q: Query, mut ask: Asked) needs { Mac } {
+    let draft = std.mem.replace(mut q.draft, .None)
+    let d = move draft ?? return
+    if d.first {
+        let end = d.input.len()
+        g.select(key, end, end)
+        d.first = false
+    }
+    if g.key(.Escape, NONE) {
+        g.blur()
+        return
+    }
+    let done = g.key(.Enter, NONE) || g.key(.Tab, NONE)
+    let box = inset(r, 2.0, 2.0)
+    g.boxed(box, g.c.bg, 4.0, 1.0, g.c.mint)
+    let out = g.field(key, inset(box, 8.0, 0.0), mut d.input, Field { face: font(15.0) })
+    if done { g.blur() }
+    if done || out.lost || !out.focused { ask.commit = true }
+    q.draft = .Some(d)
+}

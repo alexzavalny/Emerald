@@ -96,7 +96,8 @@ final class Library {
             return target.map { $0 + path.dropFirst(item.path.count) }
         }
         do {
-            try vault?.relocate(path: item.path, destination: target, directory: item.isFolder)
+            let skipped = try vault?.relocate(path: item.path, destination: target, directory: item.isFolder) ?? 0
+            if skipped > 0 { message = "Links in \(skipped) notes were not updated because the files changed elsewhere." }
             favorites = favorites.compactMap(updated)
             recent = recent.compactMap(updated)
             UserDefaults.standard.set(favorites, forKey: preferences + ".favorites")

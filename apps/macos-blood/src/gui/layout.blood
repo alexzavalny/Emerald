@@ -1,0 +1,263 @@
+/// Styled, wrapped text. Every position in it is a byte offset.
+namespace emerald
+
+@derive(Copy, Eq)
+pub struct Face { pub size: f32, pub slot: u8 = REGULAR }
+
+// Slots from 16 on belong to the app. `font_path` in `mac/emerald.m` has the files.
+pub const ITALIC: u8 = 16
+pub const STRONG_ITALIC: u8 = 17
+pub const REGULAR: u8 = 18
+pub const STRONG: u8 = 19
+pub const MONO: u8 = 20
+pub const MONO_ITALIC: u8 = 21
+pub const FACES: [u8; 6] = [ITALIC, STRONG_ITALIC, REGULAR, STRONG, MONO, MONO_ITALIC]
+
+pub fn font(size: f32) -> Face { Face { size } }
+pub fn bold(size: f32) -> Face { Face { size, slot: STRONG } }
+pub fn mono(size: f32) -> Face { Face { size, slot: MONO } }
+
+pub fn Face.italic(f: Face) -> Face {
+    if f.slot == REGULAR { Face { slot: ITALIC, ..f } } else if f.slot == STRONG { Face { slot: STRONG_ITALIC, ..f } } else if f.slot == MONO { Face { slot: MONO_ITALIC, ..f } } else { f }
+}
+
+pub fn Face.is_italic(f: Face) -> bool { f.slot == ITALIC || f.slot == STRONG_ITALIC || f.slot == MONO_ITALIC }
+
+@derive(Copy)
+pub struct Format {
+    pub face: Face,
+    pub color: ui.Color,
+    pub back: Option<ui.Color> = .None,
+    pub under: Option<ui.Color> = .None,
+    pub strike: Option<ui.Color> = .None,
+}
+
+@derive(Copy)
+pub struct Run { pub end: u64, pub format: Format }
+
+/// Text and its styles before layout.
+pub struct Job {
+    pub text: str = "",
+    pub runs: Vec<Run> = [],
+    pub line: f32 = 22.0,
+}
+
+pub fn Job.new(line: f32) -> Job { Job { line } }
+
+pub fn Job.plain(text: str, format: Format, line: f32) -> Job {
+    let job = Job { line }
+    job.add(text, format)
+    job
+}
+
+/// Ends the text at `end` with an ellipsis.
+fn Job.shorten(mut job: Job, end: u64) {
+    job.text = "${job.text[..end]}…"
+    while job.runs.len() > 1 && job.runs[job.runs.len() - 2].end >= end { job.runs.truncate(job.runs.len() - 1) }
+    let last = job.runs.len() - 1
+    job.runs[last].end = job.text.len()
+}
+
+pub fn Job.add(mut job: Job, text: str, format: Format) {
+    if text.is_empty() && !job.runs.is_empty() { return }
+    job.text.push(text)
+    job.runs.push(Run { end: job.text.len(), format })
+}
+
+@derive(Copy)
+pub struct Row { pub start: u64, pub end: u64, pub width: f32 }
+
+pub struct Galley {
+    key: u64 = 0,
+    pub job: Job = Job {},
+    pub rows: Vec<Row> = [],
+    /// The x of each byte, relative to its row. The last item belongs to the end of the text.
+    xs: Vec<f32> = [],
+    pub width: f32 = 0.0,
+    pub height: f32 = 0.0,
+}
+
+fn Job.key(job: Job, width: f32) -> u64 {
+    let h = std.hash.wyhash(job.text, width.to_bits().to_u64() ^ (job.line.to_bits().to_u64() << 32))
+    for r in job.runs {
+        let f = r.format
+        let tint = std.hash.mix64(f.color.r.to_bits().to_u64() ^ (f.color.g.to_bits().to_u64() << 20) ^ (f.color.b.to_bits().to_u64() << 40))
+        let marks: u64 = (if f.back.is_some() { 1 } else { 0 }) | (if f.under.is_some() { 2 } else { 0 }) | (if f.strike.is_some() { 4 } else { 0 })
+        h = std.hash.mix64(h ^ (r.end << 24) ^ (f.face.slot.to_u64() << 8) ^ marks ^ (f.face.size.to_bits().to_u64() << 32) ^ tint)
+    }
+    h
+}
+
+/// The width of every prefix of `text`, one item for each byte and one for the end.
+pub fn offsets(text: str, face: Face) -> Vec<f32> needs { Mac } {
+    let xs = Vec.filled<f32>(text.len() + 1, 0.0)
+    if !text.is_empty() { Mac.text_offsets(face.slot.to_u32(), face.size, 0, std.bytes.of_str(text), mut xs) }
+    xs
+}
+
+/// Where to cut a text so that its pieces, drawn with kerning, keep the places they have without it,
+/// and slanted characters stand on their own bottoms.
+fn cuts(text: str, face: Face) -> Vec<(u64, f32)> needs { Mac } {
+    let plain = offsets(text, face)
+    let kerned = Vec.filled<f32>(text.len() + 1, 0.0)
+    Mac.text_offsets(face.slot.to_u32(), face.size, 1, std.bytes.of_str(text), mut kerned)
+    let out: Vec<(u64, f32)> = []
+    let shift: f32 = 0.0
+    let lean: f32 = 0.0
+    let i: u64 = 0
+    for c in text.chars() {
+        // Accents and joiners stay with the character before them.
+        let joins = c >= 0x300 && c < 0x370 || c == 0x200d || c >= 0xfe00 && c < 0xfe10
+        if face.is_italic() && !joins { lean = Mac.lean(face.slot.to_u32(), face.size, c) }
+        let now = plain[i] - kerned[i] + lean
+        if (now - shift).abs() > 0.05 {
+            out.push((i, plain[i] + lean))
+            shift = now
+        }
+        i += if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
+    }
+    out
+}
+
+/// Chinese and Japanese, where a row may end without a space.
+fn is_cjk(c: u32) -> bool { c >= 0x4e00 && c <= 0x9fff || c >= 0x3400 && c <= 0x4dbf || c >= 0x2b740 && c <= 0x2b81f || c >= 0x3040 && c <= 0x30ff }
+
+fn is_punctuation(c: u32) -> bool { c > 32 && c < 127 && !std.text.is_alphanumeric(std.text.Char(c)) }
+
+/// Characters that a row must not start with.
+const NO_ROW_START: str = ")]｝〕〉》」』】〙〗〟'\"｠»ヽヾーァィゥェォッャュョヮヵヶぁぃぅぇぉっゃゅょゎゕゖㇰㇱㇲㇳㇴㇵㇶㇷㇸㇹㇺㇻㇼㇽㇾㇿ々〻‐゠–〜?!‼⁇⁈⁉・、:;,。."
+
+fn starts_row(c: u32) -> bool {
+    for no in NO_ROW_START.chars() { if no == c { return false } }
+    true
+}
+
+/// Lays the text out in rows of at most `width` points.
+pub fn Galley.new(move job: Job, width: f32) -> Galley needs { Mac } {
+    let key = job.key(width)
+    let n = job.text.len()
+    let xs = Vec.filled<f32>(n + 1, 0.0)
+    let from: u64 = 0
+    let pen: f32 = 0.0
+    // Measure each run piece by piece, so a line break never joins two lines.
+    for run in job.runs {
+        let at = from
+        while at < run.end {
+            let stop = std.text.find_byte_in(job.text, at, run.end, '\n')
+            if stop > at {
+                let part = offsets(job.text[at..stop].clone(), run.format.face)
+                for i in 0..stop - at { xs[at + i] = pen + part[i] }
+                pen += part[stop - at]
+            }
+            if stop < run.end {
+                xs[stop] = pen
+                pen = 0.0
+            }
+            at = stop + 1
+        }
+        from = run.end
+    }
+    xs[n] = pen
+    let g = Galley { key, job, xs }
+    g.break_rows(width)
+    g
+}
+
+fn Galley.break_rows(mut g: Galley, width: f32) {
+    let n = g.job.text.len()
+    let start: u64 = 0
+    while true {
+        let stop = std.text.find_byte_in(g.job.text, start, n, '\n')
+        let row = start
+        let base: f32 = if start < n { g.xs[start] } else { 0.0 }
+        // Where a row may end, best first: after a word, a dash, other punctuation or any character.
+        let word = start
+        let dash = start
+        let mark = start
+        let at = start
+        while at < stop {
+            let c = std.text.decode_char(g.job.text, at)
+            let next = at + c.len
+            let right = if next == stop && stop < n { g.xs[stop] } else { g.xs[next] }
+            // As in egui, a space counts too: a word whose space does not fit moves to the next row.
+            if right - base > width && at > row {
+                let cut = if word > row { word } else if dash > row { dash } else if mark > row { mark } else { at }
+                g.push_row(row, cut, base)
+                row = cut
+                base = g.right_of(cut)
+            }
+            let after: u32 = if next < stop { std.text.decode_char(g.job.text, next).c } else { 0 }
+            if c.c != 0xa0 && std.text.is_whitespace(std.text.Char(c.c)) {
+                word = next
+            } else if is_cjk(c.c) && starts_row(after) {
+                word = next
+            } else if c.c == '-' {
+                dash = next
+            } else if is_punctuation(c.c) {
+                mark = next
+            } else if is_cjk(after) {
+                word = next
+            }
+            at = next
+        }
+        g.push_row(row, stop, base)
+        // The bytes of a row now count from its start.
+        if stop >= n { break }
+        start = stop + 1
+    }
+    let i: u64 = 0
+    for r in g.rows {
+        let base = g.xs[r.start]
+        let to = if i + 1 < g.rows.len() && g.rows[i + 1].start == r.end { r.end } else { r.end + 1 }
+        for k in r.start..to { g.xs[k] -= base }
+        g.width = std.num.max(g.width, r.width)
+        i += 1
+    }
+    g.height = g.rows.len().to_f32() * g.job.line
+}
+
+fn Galley.right_of(g: Galley, at: u64) -> f32 { g.xs[at] }
+
+fn Galley.push_row(mut g: Galley, start: u64, end: u64, base: f32) {
+    g.rows.push(Row { start, end, width: if end > start { g.xs[end] - base } else { 0.0 } })
+}
+
+/// The row that shows the caret at `at`. A caret at a soft break belongs to the next row.
+pub fn Galley.row_of(g: Galley, at: u64) -> u64 {
+    let i = g.rows.len() - 1
+    while i > 0 && g.rows[i].start > at { i -= 1 }
+    i
+}
+
+/// The x of byte `at` in row `row`.
+pub fn Galley.x_in(g: Galley, row: u64, at: u64) -> f32 {
+    let r = g.rows[row]
+    if at >= r.end { r.width } else { g.xs[std.num.max(at, r.start)] }
+}
+
+/// The left end of the caret's top edge.
+pub fn Galley.caret(g: Galley, at: u64) -> (f32, f32) {
+    let row = g.row_of(at)
+    (g.x_in(row, at), row.to_f32() * g.job.line)
+}
+
+/// The caret position in `row` closest to `x`.
+pub fn Galley.at_x(g: Galley, row: u64, x: f32) -> u64 {
+    let r = g.rows[row]
+    let soft = row + 1 < g.rows.len() && g.rows[row + 1].start == r.end
+    let at = r.start
+    while at < r.end {
+        let next = std.text.next_grapheme(g.job.text, at)
+        if x < (g.x_in(row, at) + g.x_in(row, next)) / 2.0 { break }
+        // The end of a wrapped row is the start of the next one.
+        if soft && next >= r.end { break }
+        at = next
+    }
+    at
+}
+
+/// The caret position closest to a point.
+pub fn Galley.at(g: Galley, x: f32, y: f32) -> u64 {
+    let row = std.num.clamp((y / g.job.line).floor(), 0.0, (g.rows.len() - 1).to_f32()).to_u64()
+    g.at_x(row, x)
+}

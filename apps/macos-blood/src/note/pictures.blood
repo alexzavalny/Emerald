@@ -1,0 +1,112 @@
+/// Loads pictures off the main thread. Loading starts when the pointer reaches a row or a note, and
+/// recent pictures stay ready.
+namespace emerald
+
+pub enum Loaded { Shown { image: ui.ImageId, w: f32, h: f32 }, Failed { message: str } }
+
+/// How many pictures stay ready, and how many load at once. Each one can take 16 MB.
+const READY: u64 = 4
+const MAX_BYTES: u64 = 100663296
+
+pub struct Pictures {
+    ready: Vec<(str, Loaded)> = [],
+    loading: Vec<str> = [],
+    /// Files for the background workers to read.
+    pub wanted: Vec<str> = [],
+}
+
+/// A picture in the open note.
+pub struct Picture {
+    file: str,
+    /// Known from the start of the file, to keep space before the picture loads.
+    size: Option<(f32, f32)> = .None,
+    loaded: Option<Loaded> = .None,
+}
+
+/// Unpacked pixels, and the file they came from.
+pub struct Pixels { pub rgba: Vec<u8>, pub w: u32, pub h: u32, pub ext: str, pub bytes: Vec<u8> }
+
+pub fn read_picture(file: str) -> Pixels needs { Mac, std.sys.Fs } fails { emerald.core.Fail } {
+    let st = std.sys.Fs.stat(file) ?? fail emerald.core.Fail { message: "Choose a local image file." }
+    if st.kind != .File { fail emerald.core.Fail { message: "Choose a local image file." } }
+    if st.len > MAX_BYTES { fail emerald.core.Fail { message: "Choose an image under 96 MiB." } }
+    let bytes = try { std.sys.Fs.read(file)? } catch { std.sys.IoError { kind, path } => fail emerald.core.Fail.from_io(std.sys.IoError { kind, path }) }
+    let info = Vec.filled<u32>(3, 0)
+    let size = Mac.picture(bytes, 2000, mut info)
+    if size == -1 { fail emerald.core.Fail { message: "Choose a PNG, JPEG or WebP image." } }
+    if size < 0 { fail emerald.core.Fail { message: "This image is broken or too large to show." } }
+    let ext = if info[2] == 1 { "png" } else if info[2] == 2 { "jpg" } else { "webp" }
+    Pixels { rgba: taken(size.to_u64()), w: info[0], h: info[1], ext: ext.clone(), bytes }
+}
+
+fn dataless(file: str) -> bool needs { Mac } { Mac.dataless(std.bytes.of_str(file)) != 0 }
+
+/// Finds out the size at once and leaves the rest to `update`.
+fn find_picture(root: str, path: Option<str>) -> Picture needs { Mac, std.sys.Fs } {
+    let missing = Picture { file: "", loaded: .Some(.Failed { message: "Not a file in this vault." }) }
+    let name = path ?? return missing
+    let file = emerald.core.checked(root, name) ?? return missing
+    let size: Option<(f32, f32)> = .None
+    if !dataless(file) {
+        let info = Vec.filled<u32>(3, 0)
+        if Mac.picture_size(std.bytes.of_str(file), mut info) != 0 { size = .Some((info[0].to_f32(), info[1].to_f32())) }
+    }
+    Picture { file: name.clone(), size }
+}
+
+pub fn Pictures.get(p: Pictures, path: str) -> Option<Loaded> {
+    for r in p.ready { if r.0 == path { return .Some(r.1.clone()) } }
+    .None
+}
+
+fn Pictures.update(mut p: Pictures, mut picture: Picture) {
+    if picture.loaded.is_some() { return }
+    picture.loaded = p.get(picture.file)
+    if picture.loaded.is_none() { p.load(picture.file) }
+}
+
+/// Asks for a picture, unless enough are on their way already.
+pub fn Pictures.load(mut p: Pictures, path: str) {
+    if p.loading.len() >= READY || p.get(path).is_some() || p.loading.contains(path) { return }
+    p.loading.push(path.clone())
+    p.wanted.push(path.clone())
+}
+
+pub fn Pictures.arrived(mut p: Pictures, path: str, move loaded: Loaded) {
+    p.loading.retain { l => l != path }
+    if p.ready.len() == READY { let _ = (try p.ready.remove(0)).ok() }
+    p.ready.push((path.clone(), loaded))
+}
+
+pub fn Pictures.forget(mut p: Pictures, path: str) { p.ready.retain { r => r.0 != path } }
+
+/// Gets a picture, or the first ones in a note, ready before the click. Files that are only in
+/// iCloud wait for the click.
+pub fn Pictures.hover(mut p: Pictures, root: str, idx: emerald.core.Index, path: str) needs { Mac } {
+    let files: Vec<str> = []
+    if idx.note(path) is .Some(note) {
+        if note.properties.cover() is .Some(cover) {
+            let url = cover.to_owned()
+            if emerald.core.relative(path, url) is .Some(file) { files.push(file.clone()) }
+        }
+        if note.text.contains("](") {
+            for line in std.text.lines_views(note.text) {
+                if files.len() >= READY { break }
+                if !line.contains("](") { continue }
+                let block = emerald.core.Block.parse(line)
+                let target = (block.image() ?? continue).to_owned()
+                if emerald.core.relative(path, target) is .Some(file) { files.push(file.clone()) }
+            }
+        }
+    } else if emerald.core.contains_path(idx.images, path) {
+        files.push(path.clone())
+    }
+    for file in files { if p.loading.len() < READY && p.get(file).is_none() && !p.loading.contains(file) && !dataless("${root}/${file}") { p.load(file) } }
+}
+
+fn shows(loaded: Option<Loaded>, image: ui.ImageId) -> bool { if loaded is .Some(.Shown { image: i, .. }) { i == image } else { false } }
+
+/// Whether anything still draws the image.
+fn Pictures.holds(p: Pictures, image: ui.ImageId) -> bool { p.ready.find_index { r => shows(.Some(r.1.clone()), image) }.is_some() }
+
+fn Editor.holds(e: Editor, image: ui.ImageId) -> bool { e.images.find_index { p => shows(p.1.loaded.clone(), image) }.is_some() }

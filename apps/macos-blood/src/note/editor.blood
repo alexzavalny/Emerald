@@ -1,0 +1,318 @@
+/// The state of an open note, and the commands that change it.
+namespace emerald
+
+/// What the editor asks the app to do.
+pub enum Action {
+    PickLive { block: u64, provider: emerald.core.Provider },
+    MovieSettings,
+    Generate(u64),
+    Link(str),
+    Rename,
+    /// Replaces these blocks, or sets the cover without a range.
+    PickImage(Option<(u64, u64)>),
+}
+
+pub struct Editor {
+    pub doc: Document,
+    draft: Option<Draft> = .None,
+    /// The Markdown source while it shows instead of blocks.
+    pub source: Option<str> = .None,
+    pub changed: bool = false,
+    pub jump: Option<u64> = .None,
+    pub caret: Caret = Caret {},
+    /// Where the caret goes on the next run.
+    focus: Option<Caret> = .None,
+    active: Option<u64> = .None,
+    cell_cursor: Option<u64> = .None,
+    /// Bold or italic for text that is typed next: its marker and the range so far.
+    typing: Option<(str, u64, u64)> = .None,
+    heights: Vec<f32> = [],
+    width: f32 = 0.0,
+    images: Vec<(str, Picture)> = [],
+    action: Option<Action> = .None,
+    dragging: Option<u64> = .None,
+    choice: u64 = 0,
+    live_menu: bool = false,
+    dismissed: bool = false,
+    zoom: Vec<u64> = [],
+    reset_scroll: bool = false,
+}
+
+pub fn Editor.new(body: str) -> Editor { Editor { doc: Document.new(body), focus: if body.is_empty() { .Some(caret(0, 0)) } else { .None } } }
+
+pub fn Editor.markdown(e: Editor) -> str { if e.source is .Some(s) { s.clone() } else { e.doc.markdown() } }
+
+fn Editor.root(e: Editor) -> Option<u64> { if e.zoom.is_empty() { .None } else { .Some(e.zoom[e.zoom.len() - 1]) } }
+
+fn Editor.is_root(e: Editor, i: u64) -> bool { e.root() == .Some(i) }
+
+/// The blocks that show: all, or the ones under the block zoomed into.
+fn Editor.visible(e: Editor) -> (u64, u64) { if e.root() is .Some(i) { (i, e.doc.subtree(i)) } else { (0, e.doc.blocks.len()) } }
+
+/// Lets go of what only the open note needs.
+pub fn Editor.park(mut e: Editor) {
+    e.images = []
+    e.dragging = .None
+    e.doc.end_typing()
+    if e.active.is_some() { e.focus = .Some(e.caret) }
+    e.active = .None
+}
+
+pub fn Editor.jump_to(mut e: Editor, i: u64) {
+    e.jump = .Some(i)
+    e.focus = .None
+    e.active = .None
+    e.caret = caret(i, 0)
+}
+
+fn Editor.next_visible(e: Editor, i: u64) -> u64 { if e.doc.blocks[i].folded { std.num.min(e.doc.fold_end(i), e.visible().1) } else { i + 1 } }
+
+fn Editor.previous_visible(e: Editor, i: u64) -> u64 {
+    for j in e.visible().0..i - 1 { if e.doc.blocks[j].folded && e.doc.fold_end(j) >= i { return j } }
+    i - 1
+}
+
+pub fn Editor.toggle_fold(mut e: Editor, i: u64) {
+    let (from, to) = e.visible()
+    if i < from || i >= to { return }
+    let folded = e.doc.blocks[i].folded
+    e.set_fold(i, !folded)
+}
+
+fn Editor.set_fold(mut e: Editor, i: u64, folded: bool) {
+    let end = e.doc.fold_end(i)
+    if folded && end <= i + 1 { return }
+    e.doc.blocks[i].folded = folded
+    if folded && e.caret.block > i && e.caret.block < end {
+        e.active = .None
+        e.focus = .None
+        e.caret = caret(i, 0)
+    }
+    e.dragging = .None
+    e.doc.end_typing()
+}
+
+pub fn Editor.fold_all(mut e: Editor, fold: bool) {
+    let (from, to) = e.visible()
+    for i in from..to { if e.doc.blocks[i].folded != fold { e.set_fold(i, fold) } }
+}
+
+/// Moves a block with everything folded under it.
+fn Editor.move_block(mut e: Editor, from: u64, destination: u64, pos: u64) {
+    let end = e.next_visible(from)
+    if destination >= from && destination <= end { return }
+    let to = if destination > from { destination - (end - from) } else { destination }
+    e.doc.move_range(from, end, to)
+    e.modified(caret(to, pos))
+}
+
+fn Editor.move_by_key(mut e: Editor, i: u64, up: bool, pos: u64) {
+    let (from, to) = e.visible()
+    if e.is_root(i) { return }
+    if up {
+        if i == from { return }
+        let prev = e.previous_visible(i)
+        if !e.is_root(prev) { e.move_block(i, prev, pos) }
+    } else {
+        let next = e.next_visible(i)
+        if next < to {
+            let after = e.next_visible(next)
+            e.move_block(i, after, pos)
+        }
+    }
+}
+
+fn Editor.set_depth(mut e: Editor, depth: u64) {
+    e.zoom.truncate(depth)
+    e.active = .None
+    e.focus = .None
+    e.dragging = .None
+    e.jump = .None
+    e.heights = []
+    e.reset_scroll = true
+    e.caret = caret(e.root() ?? 0, 0)
+}
+
+pub fn Editor.zoom_in(mut e: Editor, i: u64) {
+    let (from, to) = e.visible()
+    if e.is_root(i) || i < from || i >= to { return }
+    e.doc.blocks[i].folded = false
+    e.zoom.push(i)
+    let depth = e.zoom.len()
+    e.set_depth(depth)
+}
+
+pub fn Editor.zoom_at_caret(mut e: Editor) {
+    let pos = e.caret
+    e.zoom_in(pos.block)
+    if e.is_root(pos.block) { e.put_caret(pos) }
+}
+
+pub fn Editor.zoom_out(mut e: Editor) {
+    let i = e.root() ?? return
+    let depth = e.zoom.len() - 1
+    e.set_depth(depth)
+    e.jump = .Some(i)
+    e.caret = caret(i, 0)
+}
+
+fn Editor.child_indent(e: Editor) -> str {
+    let i = e.root() ?? return ""
+    let b = e.doc.blocks[i].clone()
+    if b.kind() is .Heading(_) { b.indent().to_owned() } else { "${b.indent()}  " }
+}
+
+fn Editor.insert_blank(mut e: Editor, at: u64) {
+    let block = emerald.core.Block { prefix: e.child_indent() }
+    let was = e.caret
+    e.doc.change(at, at, [block], was)
+    e.modified(caret(at, 0))
+}
+
+/// The kind a block shows as. The block zoomed into looks like a heading.
+fn Editor.display_kind(e: Editor, i: u64) -> emerald.core.Kind {
+    let kind = e.doc.blocks[i].kind()
+    if e.is_root(i) && !is_closed(kind) { .Heading(1) } else { kind }
+}
+
+pub fn Editor.toggle_source(mut e: Editor) {
+    e.zoom = []
+    let source = std.mem.replace(mut e.source, .None)
+    if move source is .Some(text) {
+        if e.doc.markdown() != text {
+            let folds = e.doc.folds()
+            e.doc = Document.new(text)
+            e.doc.restore_folds(folds)
+            e.heights = []
+        }
+    } else {
+        e.source = .Some(e.doc.markdown())
+    }
+    e.active = .None
+    e.focus = .None
+    e.caret = Caret {}
+}
+
+/// Puts the caret in a block on the next run.
+fn Editor.put_caret(mut e: Editor, pos: Caret) {
+    e.typing = .None
+    let i = std.num.min(pos.block, e.doc.blocks.len() - 1)
+    let last = if e.doc.blocks[i].table is .Some(t) { t.rows.len() * t.columns() - 1 } else { Inline.of(e.doc.blocks[i]).text.len() }
+    e.caret = caret(i, std.num.min(pos.at, last))
+    e.cell_cursor = .None
+    e.focus = .Some(e.caret)
+    e.active = .None
+    e.dismissed = false
+    e.live_menu = false
+    e.choice = 0
+}
+
+fn Editor.modified(mut e: Editor, pos: Caret) {
+    e.changed = true
+    e.put_caret(pos)
+}
+
+pub fn Editor.undo(mut e: Editor, redo: bool) {
+    let was = e.caret
+    if e.doc.undo(redo, was) is .Some(pos) { e.modified(pos) }
+}
+
+/// Replaces block `i` and puts the caret at `pos` in it.
+fn Editor.set_block(mut e: Editor, i: u64, move b: emerald.core.Block, pos: u64) {
+    let was = e.caret
+    e.doc.change(i, i + 1, [b], was)
+    e.modified(caret(i, pos))
+}
+
+fn Editor.convert(mut e: Editor, i: u64, marker: str, slash: bool) {
+    let b = e.doc.blocks[i].clone()
+    let was = e.caret
+    let replace = slash || b.text.is_empty()
+    if marker == "table" {
+        let at = if replace { i } else { i + 1 }
+        let indent = if !replace && e.is_root(i) { e.child_indent() } else { b.indent().to_owned() }
+        e.doc.change(at, i + 1, [emerald.core.Block.from_table(indent, emerald.core.Table.blank())], was)
+        e.modified(caret(at, 0))
+        return
+    }
+    if marker == "![" {
+        e.action = .Some(.PickImage(.Some(if replace || b.kind() == .Image { (i, i + 1) } else { (i + 1, i + 1) })))
+        e.dismissed = true
+        return
+    }
+    if slash { b.text = "" }
+    if marker == "---" && !b.text.is_empty() {
+        e.doc.change(i + 1, i + 1, [emerald.core.Block.parse("---")], was)
+        e.changed = true
+        return
+    }
+    b.convert(marker)
+    if marker == "---" {
+        e.doc.change(i, i + 1, [b, emerald.core.Block {}], was)
+        e.modified(caret(i + 1, 0))
+    } else {
+        let end = if marker == "```" { 0 } else { std.u64.MAX }
+        e.set_block(i, b, end)
+    }
+}
+
+pub fn Editor.insert_generated(mut e: Editor, i: u64, output: str) {
+    let block = e.doc.blocks[i].clone()
+    let replace = block.text.is_empty()
+    let start = if replace { i } else if block.kind() is .Heading(_) { i + 1 } else { e.doc.subtree(i) }
+    let indent = if e.is_root(i) && !replace { e.child_indent() } else { block.indent().to_owned() }
+    let blocks = emerald.core.parse(output.trim())
+    for j in 0..blocks.len() {
+        blocks[j].prefix = "${indent}${blocks[j].prefix}"
+        if blocks[j].table is .Some(t) { blocks[j].text = t.markdown(blocks[j].prefix) }
+    }
+    if replace && !block.prefix.trim().is_empty() && blocks[0].kind() == .Text { blocks[0].prefix = block.prefix.clone() }
+    let end = start + blocks.len() - 1
+    let was = e.caret
+    e.doc.change(start, if replace { start + 1 } else { start }, blocks, was)
+    while !e.zoom.is_empty() && (end < e.visible().0 || end >= e.visible().1) { e.zoom_out() }
+    e.jump = .Some(start)
+    e.modified(caret(end, std.u64.MAX))
+}
+
+/// Copies a picture into the vault, and puts it in the note. Returns its path in the vault.
+pub fn Editor.insert_image(mut e: Editor, root: str, note: str, range: Option<(u64, u64)>, file: str) -> str needs { Mac, std.sys.Fs } fails { emerald.core.Fail } {
+    let pixels = read_picture(file)?
+    let stem = emerald.core.title(emerald.core.file_name(file)).to_owned()
+    let block = emerald.core.Block.parse(emerald.core.store_image(root, note, stem, pixels.ext, pixels.bytes)?)
+    let url = (block.image() ?? "").to_owned()
+    let path = emerald.core.relative(note, url) ?? ""
+    e.changed = true
+    if range is .Some(r) {
+        block.prefix = if r.0 == r.1 { e.child_indent() } else { e.doc.blocks[r.0].indent().to_owned() }
+        let was = e.caret
+        e.doc.change(r.0, r.1, [block], was)
+        e.active = .None
+        e.focus = .None
+        e.caret = caret(r.0, 0)
+        e.jump = .Some(r.0)
+    } else {
+        let crlf = e.doc.crlf
+        e.doc.properties.set("cover", .Some(emerald.core.unescape(url)), crlf)
+    }
+    path
+}
+
+pub fn Editor.insert_live(mut e: Editor, i: u64, markdown: str) {
+    let block = emerald.core.Block.parse(markdown)
+    block.prefix = e.doc.blocks[i].indent().to_owned()
+    let inserting = e.doc.blocks[i].kind() != .Live
+    let blocks: Vec<emerald.core.Block> = [block]
+    if inserting && i + 1 == e.doc.blocks.len() { blocks.push(emerald.core.Block {}) }
+    let was = e.caret
+    e.doc.change(i, i + 1, blocks, was)
+    e.modified(caret(if inserting { i + 1 } else { i }, 0))
+}
+
+fn Editor.delete_block(mut e: Editor, i: u64) {
+    if e.is_root(i) { e.zoom_out() }
+    let rest: Vec<emerald.core.Block> = if e.doc.blocks.len() == 1 { [emerald.core.Block {}] } else { [] }
+    let was = e.caret
+    e.doc.change(i, i + 1, rest, was)
+    e.modified(caret(i, 0))
+}

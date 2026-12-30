@@ -1,0 +1,63 @@
+/// The macOS services in `mac/emerald.m`.
+namespace emerald
+
+pub shareable extern service Mac {
+    fn take(mut out: [u8]) = "em_take"
+    fn text_offsets(face: u32, size: f32, kern: u32, text: [u8], mut out: [f32]) = "em_text_offsets"
+    fn lean(face: u32, size: f32, c: u32) -> f32 = "em_lean"
+    fn font_path(face: u32) -> i64 = "em_font_path"
+    fn text_height(face: u32, size: f32) -> f32 = "em_text_height"
+    fn dress_window() = "em_dress_window"
+    fn set_look(look: u32) = "em_set_look"
+    fn system_dark() -> u32 = "em_system_dark"
+    fn reduce_motion() -> u32 = "em_reduce_motion"
+    fn drag_window() = "em_drag_window"
+    fn clip_text() -> i64 = "em_clip_text"
+    fn clip_set(text: [u8]) = "em_clip_set"
+    fn choose(kind: u32, message: [u8]) -> i64 = "em_choose"
+    fn open(target: [u8]) -> u32 = "em_open"
+    fn reveal(path: [u8]) = "em_reveal"
+    fn picture_size(path: [u8], mut info: [u32]) -> u32 = "em_picture_size"
+    fn picture(bytes: [u8], limit: u32, mut info: [u32]) -> i64 = "em_picture"
+    fn dataless(path: [u8]) -> u32 = "em_dataless"
+    fn http(url: [u8], headers: [u8], body: [u8], seconds: u32, mut size: u64) -> u32 = "em_http"
+    fn secret_exists(service: [u8], account: [u8]) -> i32 = "em_secret_exists"
+    fn secret_get(service: [u8], account: [u8], mut size: u64) -> i32 = "em_secret_get"
+    fn secret_set(service: [u8], account: [u8], value: [u8]) -> i32 = "em_secret_set"
+    fn secret_delete(service: [u8], account: [u8]) -> i32 = "em_secret_delete"
+    fn secret_message(status: i32) -> i64 = "em_secret_message"
+    fn resources() -> i64 = "em_resources"
+    fn info(key: [u8]) -> i64 = "em_info"
+    fn about() -> u32 = "em_about"
+    fn quit() = "em_quit"
+    fn wake_fd() -> i32 = "em_wake_fd"
+    fn wake() = "em_wake"
+    fn wake_clear() = "em_wake_clear"
+    fn latin(c: u32) -> u32 = "em_latin"
+    fn watch_pinch() = "em_watch_pinch"
+    fn pinch(mut at: [f32]) -> f32 = "em_pinch"
+}
+
+/// Collects the bytes of the last call that kept some.
+pub fn taken(size: u64) -> Vec<u8> needs { Mac } {
+    let out = Vec.filled<u8>(size, 0)
+    Mac.take(mut out)
+    out
+}
+
+fn taken_text(size: i64) -> Option<str> needs { Mac } {
+    if size < 0 { return .None }
+    .Some(std.text.from_utf8_lossy(taken(size.to_u64())))
+}
+
+pub fn font_path(face: u8) -> str needs { Mac } { taken_text(Mac.font_path(face.to_u32())) ?? "" }
+
+pub fn info(key: str) -> str needs { Mac } { taken_text(Mac.info(std.bytes.of_str(key))) ?? "unknown" }
+
+pub fn clipboard_text() -> Option<str> needs { Mac } { taken_text(Mac.clip_text()) }
+
+pub fn copy_text(text: str) needs { Mac } { Mac.clip_set(std.bytes.of_str(text)) }
+
+pub fn choose_folder() -> Option<str> needs { Mac } { taken_text(Mac.choose(0, b"Open a Markdown folder")) }
+
+pub fn choose_picture() -> Option<str> needs { Mac } { taken_text(Mac.choose(1, b"Choose an image")) }

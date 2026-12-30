@@ -1,0 +1,171 @@
+/// The dialogs for search, names, deletion and help.
+namespace emerald
+
+struct Words { heading: str, ok: str, detail: str = "" }
+
+fn App.words(a: App, d: Dialog) -> Words {
+    let query = emerald.core.contains_path(a.idx.queries, a.target)
+    let image = emerald.core.contains_path(a.idx.images, a.target)
+    let w = match d {
+        .Search => Words { heading: "Search vault", ok: "Create note" }
+        .Query => Words { heading: "New query", ok: "Create", detail: "Save a table view of the notes in your vault." }
+        .New => Words { heading: "New note", ok: "Create", detail: "Use a slash to place your note in a folder." }
+        .Folder => Words { heading: "New folder", ok: "Create", detail: "Separate nested folders with a slash." }
+        .Rename => if query {
+            Words { heading: "Rename query", ok: "Rename", detail: "The notes in this query will stay in place." }
+        } else if a.target_dir {
+            Words { heading: "Rename folder", ok: "Rename", detail: "Links to its notes and pictures will be updated." }
+        } else {
+            Words { heading: "Rename or move", ok: "Rename", detail: "Links to it will be updated." }
+        }
+        .Copy => Words { heading: "Save a copy", ok: "Save copy", detail: "Your original file will stay in place." }
+        .Delete => if query {
+            Words { heading: "Move query to trash?", ok: "Move to trash", detail: "Only the saved query will be removed. Your notes will stay in place." }
+        } else if a.target_dir {
+            Words { heading: "Move folder to trash?", ok: "Move to trash", detail: "The folder and all its contents will move to the vault’s .trash folder." }
+        } else {
+            Words { heading: if image { "Move image to trash?" } else { "Move note to trash?" }, ok: "Move to trash", detail: "You can recover the file from the vault’s .trash folder." }
+        }
+        .Reload => Words { heading: "Discard local edits?", ok: "Reload", detail: "Reload the version on disk. Your unsaved edits will be lost." }
+        .Help => Words { heading: "Keyboard shortcuts", ok: "Done" }
+        .About => Words { heading: "About Emerald", ok: "Done" }
+    }
+    if (d == .New || d == .Folder) && !a.target.is_empty() { w.detail = "In ${a.target.replace("/", " / ")}" }
+    w
+}
+
+fn App.name_hint(a: App, d: Dialog) -> str {
+    let rename = d == .Rename
+    if d == .Search { return "Search titles, text or #tags" }
+    if d == .Query || (rename && emerald.core.contains_path(a.idx.queries, a.target)) { return "Query name" }
+    if d == .Folder || (rename && a.target_dir) { return "Folder name" }
+    if rename && emerald.core.contains_path(a.idx.images, a.target) { "Image name" } else { "Note name" }
+}
+
+fn App.show_dialog(mut a: App, mut g: Gui, d: Dialog) needs { Mac, std.sys.Fs, std.sys.Clock } {
+    let words = a.words(d)
+    let accept = false
+    let cancel = false
+    if !a.first && g.key(.Enter, NONE) { accept = true }
+    if a.first {
+        if d == .Help || d == .About || d == .Delete || d == .Reload {
+            g.blur()
+        } else {
+            let start: u64 = if d == .Rename && emerald.core.cut_last(a.query, "/") is .Some(parts) { parts.0.len() + 1 } else { 0 }
+            let end = a.query.len()
+            g.select(id("dialog field"), start, end)
+        }
+    }
+    let closes = g.dialog(id("dialog", if d == .Search { 1 } else { 0 }), if d == .Search { 525.0 } else { 427.0 }, 20.0) { mut g, r =>
+        let _ = g.text(r.x, r.y + 15.5, words.heading, bold(22.0), g.c.text)
+        if g.tool(id("close dialog"), r.right() - 12.0, r.y + 15.5, "close", "Close", g.c.muted).clicked { cancel = true }
+        let y = r.y + 47.0
+        match d {
+            .Help => y = help_list(mut g, r, y)
+            .About => {
+                y = g.paragraph(r.x, y, r.w, "Version ${info("CFBundleShortVersionString")}", font(18.0), g.c.text)
+                y = g.paragraph(r.x, y + 6.0, r.w, "Written in Blood ${info("BloodVersion")}", font(15.0), g.c.muted)
+            }
+            .Delete | .Reload => y = g.paragraph(r.x, y, r.w, a.target, font(18.0), g.c.text)
+            _ => {
+                let (bottom, chosen) = a.dialog_field(mut g, r, y, d)
+                y = bottom
+                if chosen { accept = true }
+            }
+        }
+        if !words.detail.is_empty() { y = g.paragraph(r.x, y + 12.0, r.w, words.detail, font(15.0), g.c.muted) }
+        if !a.error.is_empty() { y = g.paragraph(r.x, y + 10.0, r.w, a.error, font(15.0), g.c.red) }
+        y += 16.0
+        if d == .Search && !a.results.is_empty() {
+            let _ = g.text(r.x, y + 10.0, "${a.results.len()} notes", font(14.0), g.c.muted)
+            let _ = g.text_right(r.right(), y + 10.0, "↑ ↓ Navigate       Enter Open       Esc Close", font(14.0), g.c.muted)
+            y + 20.0
+        } else {
+            let danger = d == .Delete || d == .Reload
+            if g.button(id("accept"), ui.Rect.new(r.right() - 137.0, y, 137.0, 35.0), words.ok, if danger { g.c.red } else { g.c.mint }).clicked { accept = true }
+            if d != .Help && d != .About && g.button(id("cancel"), ui.Rect.new(r.right() - 237.0, y, 90.0, 35.0), "Cancel", g.c.hover).clicked { cancel = true }
+            y + 35.0
+        }
+    }
+    a.first = false
+    if cancel || closes || (accept && a.submit()) {
+        // Submitting can open another dialog in place of this one.
+        if a.dialog == .Some(d) { a.dialog = .None }
+        if !a.failed && (cancel || closes) { a.error = "" }
+        g.blur()
+        g.used = true
+        g.redo = true
+    }
+}
+
+/// The name or search field, with results. Returns the bottom, and whether a result was clicked.
+fn App.dialog_field(mut a: App, mut g: Gui, r: ui.Rect, top: f32, d: Dialog) -> (f32, bool) needs { Mac } {
+    let previous = a.choice
+    let n = a.results.len()
+    if d == .Search && n > 0 {
+        if g.key(.Down, NONE) { a.choice = (a.choice + 1) % n }
+        if g.key(.Up, NONE) { a.choice = (a.choice + n - 1) % n }
+    }
+    let hint = a.name_hint(d)
+    let field = g.input(id("dialog field"), ui.Rect.new(r.x, top, r.w, 46.0), mut a.query, Field { face: font(18.0), hint })
+    if field.changed {
+        a.choice = 0
+        if d == .Search { a.results = a.idx.search(a.query) }
+    }
+    let y = top + 46.0
+    if d != .Search { return (y, false) }
+    y += 10.0
+    n = a.results.len()
+    if n == 0 { return (g.paragraph(r.x, y, r.w, "No matches. Press Enter to create a note.", font(16.0), g.c.body), false) }
+    a.choice = std.num.min(a.choice, n - 1)
+    let high = n.to_f32() * 46.0
+    let view = ui.Rect.new(r.x, y, r.w, std.num.min(high, std.num.max(std.num.min(322.0, g.size.h - 214.0), 46.0)))
+    if field.changed || a.first || previous != a.choice { g.scroll_to(id("results"), (if a.choice > 3 { a.choice - 3 } else { 0 }).to_f32() * 46.0) }
+    let clicked = false
+    g.scroll(id("results"), view) { mut g, top =>
+        for j in 0..n {
+            let line = ui.Rect.new(r.x, top + j.to_f32() * 46.0, r.w - g.gutter(id("results")), 46.0)
+            if !g.visible(line) { continue }
+            let path = a.results[j].path.clone()
+            let res = g.click(id("result", j), line)
+            g.name(res, path)
+            let on = a.choice == j
+            if on || res.hovered { g.fill(line, if on { g.c.active } else { g.c.hover }, 6.0) }
+            let c = if on { g.c.mint } else { g.c.text }
+            g.icon(line.x + 18.0, line.y + 23.0, 17.0, c, "file")
+            g.text_to(line.x + 36.0, line.y + 14.0, line.right(), emerald.core.title(path).to_owned(), bold(16.0), c)
+            if a.idx.note(path) is .Some(note) {
+                let preview = a.results[j].preview(note)
+                g.text_to(line.x + 36.0, line.y + 33.0, line.right(), preview, font(14.0), g.c.muted)
+            }
+            if res.clicked {
+                a.choice = j
+                clicked = true
+            }
+        }
+        top + high
+    }
+    (view.bottom(), clicked)
+}
+
+fn help_list(mut g: Gui, r: ui.Rect, y: f32) -> f32 needs { Mac } {
+    let keys = [
+        ("New note", "⌘ N"), ("Search vault", "⌘ K"), ("Close tab", "⌘ W"), ("Next / previous tab", "⌃ Tab  /  ⇧ ⌃ Tab"),
+        ("Select tab", "⌘ 1–9"), ("Collapse / expand", "⌘ ⌥ F"), ("Daily note", "⌘ T"), ("Graph view", "⌘ G"),
+        ("Favorite note", "⌘ D"), ("Open a folder", "⌘ O"), ("Markdown source", "⌘ /"), ("Undo / redo", "⌘ Z  /  ⇧ ⌘ Z"),
+        ("Zoom in / out", "⌥ ⌘ →  /  ←"), ("Move a block", "⇧ ⌘ ↑  /  ↓"), ("Settings", "⌘ ,"), ("Block menu", "/"),
+        ("Insert table", "/table"), ("Table · across / down", "Tab  /  Enter"), ("Exit table or code block", "⌘ Enter"),
+        ("Link a note", "[["), ("Bold / italic", "⌘ B  /  ⌘ I"),
+    ]
+    let high = keys.len().to_f32() * 26.0
+    let view = ui.Rect.new(r.x, y, r.w, std.num.min(high, std.num.max(g.size.h - 172.0, 26.0)))
+    g.scroll(id("shortcuts"), view) { mut g, top =>
+        for i in 0..keys.len() {
+            let cy = top + i.to_f32() * 26.0 + 13.0
+            let _ = g.text(r.x, cy, keys[i].0, font(16.0), g.c.body)
+            let _ = g.text_right(r.right() - g.gutter(id("shortcuts")), cy, keys[i].1, bold(15.0), g.c.mint)
+        }
+        top + high
+    }
+    view.bottom()
+}

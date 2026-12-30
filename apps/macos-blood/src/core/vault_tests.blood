@@ -1,0 +1,144 @@
+/// Files, links, search and queries.
+namespace emerald.core
+
+const ROOT: str = "/vault"
+
+fn vault(files: Vec<(str, str)>) -> Index needs { std.sys.Fs } fails { Fail } {
+    for (path, text) in files { create(ROOT, path, std.bytes.of_str(text))? }
+    Index.scan(ROOT)
+}
+
+fn text_of(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text("${ROOT}/${path}") ?? "missing" }
+
+test "files are never overwritten" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        assert (try create(ROOT, "../outside.md", b"")).is_err()
+        create(ROOT, "A/B.md", b"old")?
+        assert (try create(ROOT, "A/B.md", b"")).is_err()
+        assert (try replace("${ROOT}/A/B.md", b"wrong", .Some("stale"))).is_err()
+        replace("${ROOT}/A/B.md", b"right", .Some("old"))?
+        create(ROOT, "C.md", b"keep")?
+        assert (try move_file(ROOT, "A/B.md", .Some("C.md"), false)).is_err()
+        move_file(ROOT, "A/B.md", .Some("D.md"), false)?
+        move_file(ROOT, "D.md", .None, false)?
+        assert Index.scan(ROOT).notes.len() == 1
+        assert text_of("C.md") == "keep"
+        let trash = std.sys.Fs.list("${ROOT}/.trash")?
+        assert text_of(".trash/${trash[0].name}") == "right"
+        let first = store_image(ROOT, "Notes/A.md", "My: map", "png", b"1")?
+        assert first == "![My- map](Assets/My-%20map.png)"
+        assert store_image(ROOT, "Notes/A.md", "My: map", "png", b"1")? == first
+        assert store_image(ROOT, "Notes/A.md", "My: map", "png", b"2")? == "![My- map](Assets/My-%20map-2.png)"
+    }
+}
+
+test "links resolve to the nearest note" {
+    let i = Index {}
+    i.insert("A/Note.md", "Дневник #idea")
+    i.insert("B/Note.md", "")
+    i.insert("A/Two.md", "[[note|one]] [[B/Note#abc]]")
+    assert (i.resolve("A/Two.md", "note") ?? "") == "A/Note.md"
+    assert i.backlinks("B/Note.md").len() == 1
+    assert i.link_name("A/Note.md") == "A/Note"
+    for q in ["днЕВ", "#idea"] { assert found(i, q) == "A/Note.md" }
+}
+
+fn found(i: Index, q: str) -> str { std.text.join([h.path.clone() for h in i.search(q)], ",") }
+
+test "literal, then reordered, then typo matches" {
+    let i = Index {}
+    i.insert("Archive/Riga.md", "A weeknd away")
+    i.insert("Journal.md", "Weekend in Riga")
+    i.insert("Plans.md", "Weekend Riga")
+    i.insert("Other.md", "Weekend in London")
+    assert found(i, "weekend riga") == "Plans.md,Journal.md,Archive/Riga.md"
+    assert found(i, " rIGA  weekend ") == "Journal.md,Plans.md,Archive/Riga.md"
+    assert found(i, "weeknd") == "Archive/Riga.md,Journal.md,Other.md,Plans.md"
+    assert found(i, "riga london") == ""
+    assert i.search("   ").len() == 4
+}
+
+test "unicode, small typos and literal syntax" {
+    let i = Index {}
+    i.insert("Trips/Packing list.md", "Билеты на поезд\nCafés #work\n- [x] Reserve 2026")
+    for q in ["pakcing", "packking", "packng", "pickIng", "поезд БЕЛЕТЫ", "cafes", "#work", "- [x]", "Trips/Packing", "2026", "trips LIST  packing"] { assert i.search(q).len() == 1 }
+    for q in ["lst packing trips", "#wrok", "2025", "- [ ]", "пезддд", "picnig"] { assert i.search(q).is_empty() }
+}
+
+test "previews stay near the match" {
+    let i = Index {}
+    i.insert("A.md", "İstanbul\n${std.text.repeat("я", 500)} appointment tomorrow")
+    let hits = i.search("appintmnt")
+    assert hits.len() == 1
+    assert hits[0].preview(i.notes[0]).contains("appointment")
+    i.insert("A.md", "Dinner")
+    assert i.search("appintmnt").is_empty() && i.search("diner").len() == 1
+    i.remove("A.md")
+    assert i.search("diner").is_empty()
+}
+
+test "a rename updates every kind of link" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let idx = vault([("Work/Plan.md", "Me: [[Plan#Top]]"), ("A.md", "---\r\nup: \"[[Plan]]\"\r\n---\r\n**[[plan#Top|the plan]]** [[Work/Plan.md]] [x](Work/Plan.md#Top)\r\n| [[Plan\\|p]] | [[Planet]] |\r\n`[[Plan]]` [web](https://a.b/Plan)\r\n```\r\n[[Plan]]\r\n```\r\n[[Plan]]")])?
+        let moved = idx.move_item(ROOT, "Work/Plan.md", .Some("Big (new) idea.md"), false)?
+        assert moved.updated.len() == 2 && moved.skipped == 0
+        assert text_of("A.md") == "---\r\nup: \"[[Big (new) idea]]\"\r\n---\r\n**[[Big (new) idea#Top|the plan]]** [[Big (new) idea.md]] [x](Big%20%28new%29%20idea.md#Top)\r\n| [[Big (new) idea\\|p]] | [[Planet]] |\r\n`[[Plan]]` [web](https://a.b/Plan)\r\n```\r\n[[Plan]]\r\n```\r\n[[Big (new) idea]]"
+        let after = Index.scan(ROOT)
+        assert after.backlinks("Big (new) idea.md").len() == 1
+        assert (after.resolve("A.md", "/Big (new) idea.md") ?? "") == "Big (new) idea.md"
+    }
+}
+
+test "moving keeps pictures and same-named notes" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let idx = vault([("Trips/Riga.md", "![m](Assets/My%20map.png) ![f](imdb:tt0133093) [[Todo]] [[Other]]"), ("Trips/Todo.md", "trips"), ("Trips/Assets/My map.png", "x"), ("Work/Todo.md", "work"), ("Home.md", "[[Riga]] ![m](Trips/Assets/My%20map.png)")])?
+        let _ = idx.move_item(ROOT, "Trips/Riga.md", .Some("Work/Riga.md"), false)?
+        // The plain name would now find Work/Todo.
+        assert text_of("Work/Riga.md") == "![m](../Trips/Assets/My%20map.png) ![f](imdb:tt0133093) [[Trips/Todo]] [[Other]]"
+        assert relative("Work/Riga.md", "../../x.png").is_none()
+        assert text_of("Home.md").starts_with("[[Riga]]")
+        let _ = Index.scan(ROOT).move_item(ROOT, "Trips", .Some("Old/Trips"), true)?
+        assert text_of("Work/Riga.md").starts_with("![m](../Old/Trips/Assets/My%20map.png)")
+        assert text_of("Work/Riga.md").contains("[[Old/Trips/Todo]]")
+        assert text_of("Home.md") == "[[Riga]] ![m](Old/Trips/Assets/My%20map.png)"
+    }
+}
+
+test "covers follow moves" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let idx = vault([("Trips/A.md", "---\r\ntags:\r\n  - a\r\ncover: Assets/My map.png\r\n---\r\ncover: Assets/My map.png"), ("Trips/Assets/My map.png", "x"), ("Book.md", "---\ncover: hardback\n---\n")])?
+        assert idx.move_item(ROOT, "Trips/A.md", .Some("A.md"), false)?.updated.len() == 1
+        assert text_of("A.md") == "---\r\ntags:\r\n  - a\r\ncover: \"Trips/Assets/My map.png\"\r\n---\r\ncover: Assets/My map.png"
+        let after = Index.scan(ROOT)
+        assert (after.notes[0].properties.cover() ?? "") == "Trips/Assets/My map.png"
+        assert after.notes[1].properties.cover().is_none()
+    }
+}
+
+test "outside edits are never overwritten" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let idx = vault([("A.md", "[[B]]"), ("B.md", "")])?
+        std.sys.Fs.write("${ROOT}/A.md", b"[[B]] newer")?
+        let moved = idx.move_item(ROOT, "B.md", .Some("C.md"), false)?
+        assert moved.updated.is_empty() && moved.skipped == 1
+        assert text_of("A.md") == "[[B]] newer"
+    }
+}
+
+test "queries filter and sort" {
+    let i = Index {}
+    i.insert("A.md", "---\nyear: 9\nkind: Film\n---\n")
+    i.insert("B.md", "---\nyear: 10\nkind: Film\n---\n")
+    i.insert("C.md", "---\nkind: Book\n---\n")
+    let v = View { sort: "year" }
+    assert std.text.join(v.rows(i), ",") == "A.md,B.md,C.md"
+    v.toggle("year")
+    assert std.text.join(v.rows(i), ",") == "B.md,A.md,C.md"
+    v.filter = "kind"
+    v.contains = "fil"
+    assert v.rows(i).len() == 2
+    v.more = [[ANY, "10"]]
+    assert std.text.join(v.rows(i), ",") == "B.md"
+    assert std.json.decode<View>(std.json.encode(v.clone()))? == v
+    assert std.text.join(i.keys(), ",") == "kind,year"
+}

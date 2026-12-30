@@ -1,0 +1,48 @@
+/// The colors of the theme in use.
+namespace emerald
+
+@derive(Copy)
+pub struct Palette {
+    pub light: bool,
+    pub bg: ui.Color,
+    pub side: ui.Color,
+    pub line: ui.Color,
+    pub surface: ui.Color,
+    pub hover: ui.Color,
+    pub active: ui.Color,
+    pub mint: ui.Color,
+    pub text: ui.Color,
+    pub body: ui.Color,
+    pub muted: ui.Color,
+    pub dim: ui.Color,
+    pub gold: ui.Color,
+    pub lilac: ui.Color,
+    pub blue: ui.Color,
+    pub red: ui.Color,
+    pub border: ui.Color,
+    pub selection: ui.Color,
+}
+
+fn hex(c: u32) -> ui.Color { ui.Color.srgb((c >> 16).to_u8(), ((c >> 8) & 255).to_u8(), (c & 255).to_u8(), 1.0) }
+
+/// Picks the dark or the light value.
+pub fn Palette.shade(p: Palette, dark: u32, light: u32) -> ui.Color { hex(if p.light { light } else { dark }) }
+
+pub fn Palette.new(light: bool) -> Palette {
+    let pick = [
+        [0x171a1fu32, 0xffffffu32], [0x12151au32, 0xf3f5f7u32], [0x2a2e34u32, 0xdfe3e8u32], [0x22262du32, 0xf8f9fbu32],
+        [0x272c33u32, 0xe9edf1u32], [0x19342fu32, 0xe0f4ecu32], [0x64deb1u32, 0x0b7b57u32], [0xf0f2f5u32, 0x16191du32],
+        [0xcdd2dau32, 0x353b43u32], [0x949eacu32, 0x5b6673u32], [0x717c8au32, 0x6b7582u32], [0xeac079u32, 0x8a5a00u32],
+        [0xb4a1efu32, 0x6a4fc7u32], [0x86b9ecu32, 0x2b6cb0u32], [0xff928cu32, 0xb8322au32], [0x363e45u32, 0xcfd5dcu32],
+        [0x2c6054u32, 0xb5e3d0u32],
+    ]
+    let i: u64 = if light { 1 } else { 0 }
+    Palette {
+        light,
+        bg: hex(pick[0][i]), side: hex(pick[1][i]), line: hex(pick[2][i]), surface: hex(pick[3][i]),
+        hover: hex(pick[4][i]), active: hex(pick[5][i]), mint: hex(pick[6][i]), text: hex(pick[7][i]),
+        body: hex(pick[8][i]), muted: hex(pick[9][i]), dim: hex(pick[10][i]), gold: hex(pick[11][i]),
+        lilac: hex(pick[12][i]), blue: hex(pick[13][i]), red: hex(pick[14][i]), border: hex(pick[15][i]),
+        selection: hex(pick[16][i]),
+    }
+}

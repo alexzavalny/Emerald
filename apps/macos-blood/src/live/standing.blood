@@ -1,0 +1,166 @@
+/// One player's games in a tournament on Chess-Results.
+namespace emerald.live
+
+@derive(std.Json)
+pub struct Standing {
+    pub tournament: Option<Tournament>,
+    pub player: Option<Participant>,
+    results: Results,
+}
+
+@derive(std.Json)
+pub struct Tournament { pub name: str }
+
+@derive(std.Json)
+pub struct Participant { pub title: Option<str>, pub federation: Option<str>, pub performance_rating: Option<u16> }
+
+@derive(std.Json)
+struct Results { tournament_id: str, start_number: str, player: Summary, games: Vec<Game> }
+
+@derive(std.Json)
+struct Summary { name: str, points: Option<f64>, rank: Option<u32> }
+
+@derive(std.Json)
+pub struct Game {
+    pub round: Option<u16>,
+    pub color: Option<str>,
+    pub opponent_name: str,
+    pub opponent_rating: Option<u16>,
+    pub result: Option<str>,
+}
+
+pub fn Standing.name(s: Standing) -> str { display_name(s.results.player.name) }
+
+pub fn Standing.games(s: Standing) -> view Vec<Game> from { s } { s.results.games }
+
+pub fn Standing.rank(s: Standing) -> Option<u32> { s.results.player.rank }
+
+/// Points out of the rounds that have a result, such as "5.5 / 9".
+pub fn Standing.score(s: Standing) -> Option<str> {
+    let points = s.results.player.points ?? return .None
+    let out = ""
+    out.push_f64_shortest(points)
+    let played: u64 = 0
+    for g in s.results.games { if g.result is .Some(_) { played += 1 } }
+    .Some("${emerald.core.before(out, ".0") ?? out} / ${played}")
+}
+
+@derive(std.Json)
+struct Players { data: Vec<Listed> }
+
+@derive(std.Json)
+struct Listed { name: str, federation: Option<str>, appearances: Vec<Appearance> = [] }
+
+@derive(std.Json)
+struct Appearance { tournament_id: str, tournament_name: str = "", start_number: str, ends_on: Option<str> }
+
+fn filled(parts: [Option<str>], sep: str) -> str {
+    let out: Vec<str> = []
+    for p in parts { if p is .Some(s) && !s.is_empty() { out.push(s.clone()) } }
+    std.text.join(out, sep)
+}
+
+/// The value of `snr` in the query of a link.
+fn start_number(query: str) -> Option<str> {
+    for part in move query.replace("#", "&").split("&") {
+        if std.text.ascii_lower_str(part).starts_with("snr=") { return .Some(part[4..].clone()) }
+    }
+    .None
+}
+
+fn result_id(query: str) -> Option<str> {
+    let id = query.clone()
+    if emerald.core.cut(query, "chess-results.com/tnr") is .Some(parts) {
+        let tail = parts.1.to_owned()
+        let link = emerald.core.cut(tail, ".aspx?") ?? return .None
+        id = "${link.0}/${start_number(link.1.to_owned()) ?? return .None}"
+    }
+    if emerald.core.Provider.ChessResults.valid(id) { .Some(id) } else { .None }
+}
+
+fn parse_standing(bytes: [u8], id: str) -> Standing fails { emerald.core.Fail } {
+    let s: Standing = std.json.decode_bytes<Standing>(bytes) ?? fail trouble("Invalid tournament results.")
+    if "${s.results.tournament_id}/${s.results.start_number}" != id { fail trouble("Invalid tournament results.") }
+    s
+}
+
+fn Service.chess(s: Service, path: str, params: [(str, str)]) -> Vec<u8> needs { emerald.Mac } fails { emerald.core.Fail } {
+    if s.chess_api.is_empty() { fail trouble("Add your API address to chess-results.url. See the Emerald guide.") }
+    // The tunnel reports 404 when it is down, so its status codes cannot be trusted.
+    fetch("${s.chess_api}/api/v1/${path}", params, 2 << 20) ?? fail trouble("Tournament results are unavailable right now.")
+}
+
+/// The `data` of a response, as JSON text.
+fn Service.chess_data(s: Service, path: str, force: bool) -> str needs { emerald.Mac } fails { emerald.core.Fail } {
+    let params: Vec<(str, str)> = if force { [("refresh", "true")] } else { [] }
+    let bytes = s.chess(path, params)?
+    let raw = try {
+        let field = std.json.Cursor.new(bytes).opt_field("data")?
+        if field is .Some(c) { std.text.from_utf8_lossy(c.raw()?) } else { "null" }
+    } catch { std.json.Bad { .. } => fail trouble("Invalid tournament results.") }
+    raw
+}
+
+/// The API splits one card over three responses. They stay together as one cached document.
+fn Service.standing_json(s: Service, id: str, force: bool) -> Vec<u8> needs { emerald.Mac } fails { emerald.core.Fail } {
+    let parts = emerald.core.cut(id, "/") ?? fail trouble("Invalid reference.")
+    let player = "tournaments/${parts.0}/players/${parts.1}"
+    let results = s.chess_data("${player}/results", force)?
+    // Only the results are essential. Names, titles and performance are extras.
+    let person = s.chess_data(player, force) ?? "null"
+    let event = s.chess_data("tournaments/${parts.0}", force) ?? "null"
+    std.bytes.of_str("{\"results\":${results},\"player\":${person},\"tournament\":${event}}")
+}
+
+fn Service.search_results(s: Service, q: str) -> Vec<Hit> needs { emerald.Mac, std.sys.Fs } fails { emerald.core.Fail } {
+    if result_id(q) is .Some(id) {
+        let bytes = s.standing_json(id, false)?
+        let card = parse_standing(bytes, id)?
+        s.cache(.ChessResults).write(card_file(id, "json"), bytes)
+        let event: Option<str> = if card.tournament is .Some(t) { .Some(t.name.clone()) } else { .None }
+        let from: Option<str> = if card.player is .Some(p) { p.federation.clone() } else { .None }
+        return [Hit { id: id.clone(), title: filled([.Some(card.name()), event], " · "), subtitle: from ?? "" }]
+    }
+    let numbers = false
+    for i in 0..q.len() { if std.text.is_ascii_digit(q.byte(i)) { numbers = true } }
+    if q.contains("chess-results.com") || numbers { fail trouble("Paste a player’s link from Chess-Results, or search by name.") }
+    if std.text.char_count(q) < 3 { fail trouble("Type at least three letters.") }
+    listed(s.chess("players", [("q", q.clone()), ("limit", "20")])?)?
+}
+
+/// The latest events first.
+fn listed(bytes: [u8]) -> Vec<Hit> fails { emerald.core.Fail } {
+    let players: Players = std.json.decode_bytes<Players>(bytes) ?? fail trouble("Invalid player list.")
+    let rows: Vec<(str, Hit)> = []
+    for p in players.data {
+        for a in p.appearances {
+            let id = "${a.tournament_id}/${a.start_number}"
+            if !emerald.core.Provider.ChessResults.valid(id) { continue }
+            let hit = Hit {
+                id
+                title: filled([.Some(display_name(p.name)), .Some(a.tournament_name.clone())], " · ")
+                subtitle: filled([a.ends_on.clone(), p.federation.clone()], "  ·  ")
+            }
+            rows.push((a.ends_on.clone() ?? "", hit))
+        }
+    }
+    rows.sort_by { a, b => b.0.cmp(a.0) }
+    rows.truncate(100)
+    [r.1 for r in move rows]
+}
+
+test "result links, scores and search" {
+    for s in ["1234567/12", "https://chess-results.com/tnr1234567.aspx?lan=1&art=9&snr=12", "s3.chess-results.com/tnr1234567.aspx?SNR=12&art=9"] {
+        assert (result_id(s) ?? "") == "1234567/12"
+    }
+    for s in ["1234567", "1234567/", "1234567/../1", "https://chess-results.com/tnr1234567.aspx?lan=1"] { assert result_id(s) is .None }
+    let raw = b"{\"tournament\":null,\"player\":null,\"results\":{\"tournament_id\":\"1234567\",\"start_number\":\"12\",\"player\":{\"name\":\"Doe, Jane\",\"points\":1.5,\"rank\":3},\"games\":[{\"round\":1,\"color\":\"white\",\"opponent_name\":\"A\",\"opponent_rating\":0,\"result\":\"1\"},{\"round\":2,\"color\":\"black\",\"opponent_name\":\"B\",\"opponent_rating\":1500,\"result\":\"0.5\"},{\"round\":3,\"color\":null,\"opponent_name\":\"C\",\"opponent_rating\":null,\"result\":null}]}}"
+    let s = parse_standing(raw, "1234567/12")?
+    assert s.name() == "Jane Doe"
+    assert (s.score() ?? "") == "1.5 / 2"
+    let refused = try { let _ = parse_standing(raw, "1234567/13")?; false } catch { emerald.core.Fail { .. } => true }
+    assert refused
+    let hits = listed(b"{\"data\":[{\"name\":\"Doe, Jane\",\"federation\":\"LAT\",\"appearances\":[{\"tournament_id\":\"1\",\"tournament_name\":\"Old\",\"start_number\":\"2\",\"ends_on\":\"2025-01-01\"},{\"tournament_id\":\"3\",\"tournament_name\":\"New\",\"start_number\":\"4\",\"ends_on\":\"2026-01-01\"},{\"tournament_id\":\"../x\",\"start_number\":\"4\"}]},{\"name\":\"No events\",\"federation\":null}]}")?
+    assert hits.len() == 2
+    assert hits[0].id == "3/4" && hits[0].title == "Jane Doe · New"
+}

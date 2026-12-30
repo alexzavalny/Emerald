@@ -1,0 +1,176 @@
+/// Turns the shapes of a frame into nodes of `pkg/ui`.
+namespace emerald
+
+/// What the window sends to the app. `Press` is a VoiceOver press on a named control.
+pub enum Send { Input(Input), Press { x: f32, y: f32 }, Window { w: f32, h: f32, focused: bool }, Close, Quit, Wake, Tick }
+
+fn Shape.rank(s: Shape) -> u8 {
+    match s { .Fill { .. } => 0, .Text { .. } => 1, .Stroke(_) | .Triangle { .. } | .Picture { .. } => 2 }
+}
+
+fn Shape.bounds(s: Shape) -> ui.Rect {
+    match s {
+        .Fill { at, .. } | .Text { at, .. } | .Picture { at, .. } => at
+        .Stroke(l) => ui.Rect.new(std.num.min(l.a.0, l.b.0) - 1.0, std.num.min(l.a.1, l.b.1) - 1.0, (l.a.0 - l.b.0).abs() + 2.0, (l.a.1 - l.b.1).abs() + 2.0)
+        .Triangle { a, .. } => ui.Rect.new(a.0 - 6.0, a.1 - 6.0, 12.0, 12.0)
+    }
+}
+
+/// Splits a layer into groups that `pkg/ui` can draw in one node: one clip, and fills below text
+/// below everything else.
+fn groups(marks: [Mark]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let start: u64 = 0
+    let top: u8 = 0
+    for i in 0..marks.len() {
+        let rank = marks[i].shape.rank()
+        let cut = i > start && marks[i].clip != marks[start].clip
+        if !cut && rank < top {
+            let at = marks[i].shape.bounds()
+            for j in start..i {
+                if marks[j].shape.rank() > rank && touch(marks[j].shape.bounds(), at) {
+                    cut = true
+                    break
+                }
+            }
+        }
+        if cut {
+            out.push((start, i))
+            start = i
+            top = 0
+        }
+        top = std.num.max(top, rank)
+    }
+    if start < marks.len() { out.push((start, marks.len())) }
+    out
+}
+
+fn place(at: ui.Rect) -> ui.Box { ui.Box { h: .Fill, pad: ui.Insets { left: at.x, top: at.y } } }
+
+fn fixed(at: ui.Rect, style: ui.StyleId) -> ui.Box { ui.Box { w: .Fixed { pt: at.w }, h: .Fixed { pt: at.h }, style } }
+
+/// Names the controls for VoiceOver. They lie under the drawing, so they never take the pointer.
+pub fn Gui.label(g: Gui, mut v: ui.View<Send>) {
+    let first: u64 = 0
+    for l in 0..g.layers.len() { if g.layers[l].modal { first = l } }
+    for n in g.names {
+        if n.layer < first { continue }
+        let (x, y) = mid(n.rect)
+        v.stack("name${n.id}", place(n.rect)) { mut v =>
+            v.stack("button", fixed(n.rect, ui.StyleId.none())) { mut _v => () }
+            v.on_click(.Press { x, y })
+            v.describe_label(n.label)
+        }
+    }
+}
+
+/// The whole window: the names, and over them the drawing, which takes all input.
+pub fn Gui.view(g: Gui, mut v: ui.View<Send>) {
+    v.stack("all", ui.Box { h: .Fill }) { mut v =>
+        v.stack("names", ui.Box { h: .Fill }) { mut v => g.label(mut v) }
+        v.stack("page", ui.Box { h: .Fill }) { mut v => g.paint(mut v) }
+        v.on_input { move e => translate(e) }
+    }
+}
+
+/// Keys reach only the focused node, so the page takes the focus when the window opens or gets
+/// active, and after VoiceOver pressed a name.
+pub fn focus_page(m: Send, mut c: ui.Cmds<Send>) { if m is .Window { .. } | .Press { .. } { c.focus(ui.key("all").child("page")) } }
+
+/// Draws the last frame.
+pub fn Gui.paint(g: Gui, mut v: ui.View<Send>) {
+    let clip_style = v.style(ui.Style { clip_children: true })
+    for l in 0..g.layers.len() {
+        let layer = g.layers[l]
+        if layer.card {
+            let shade = v.style(ui.Style { bg: .Some(g.c.surface), radius: 10.0, shadow_blur: 22.0, shadow_dy: 6.0, shadow_alpha: 0.33 })
+            v.stack("shade${l}", place(layer.rect)) { mut v => v.stack("card", fixed(layer.rect, shade)) { mut _v => () } }
+        }
+        for (from, to) in groups(layer.marks) {
+            let clip = layer.marks[from].clip
+            v.stack("g${l}.${from}", place(clip)) { mut v =>
+                v.stack("m", fixed(clip, clip_style)) { mut v => draw_group(mut v, layer.marks, from, to, clip) }
+            }
+        }
+    }
+}
+
+fn draw_group(mut v: ui.View<Send>, marks: [Mark], from: u64, to: u64, clip: ui.Rect) {
+    for i in from..to {
+        match marks[i].shape {
+            .Fill { at, color, radius, edge, edge_color } => {
+                let r = std.num.min(radius, std.num.min(at.w, at.h) / 2.0)
+                let _ = v.paint_rect(ui.PaintRect { at: at.offset(-clip.x, -clip.y), fill: color, radius: r, border_w: edge, border_color: edge_color })
+            }
+            .Text { at, text, face, color, cuts } => {
+                let font = ui.Font.sized(face.size, face.slot)
+                let at = at.offset(-clip.x, -clip.y)
+                let from: u64 = 0
+                let x: f32 = 0.0
+                for (to, next) in cuts {
+                    if to > from { let _ = v.paint_text(text[from..to], ui.PaintText { at: ui.Rect.new(at.x + x, at.y, next - x + 4.0, at.h), color, font }) }
+                    from = to
+                    x = next
+                }
+                let _ = v.paint_text(text[from..], ui.PaintText { at: ui.Rect.new(at.x + x, at.y, at.w - x, at.h), color, font })
+            }
+            .Stroke(_) | .Triangle { .. } | .Picture { .. } => {}
+        }
+    }
+    let i = from
+    while i < to {
+        if marks[i].shape is .Picture { at, whole, image, radius } {
+            let style = v.style(ui.Style { radius, clip_children: true })
+            v.stack("p${i}", place(at.offset(-clip.x, -clip.y))) { mut v =>
+                v.stack("w", fixed(at, style)) { mut v =>
+                    v.stack("o", place(whole.offset(-at.x, -at.y))) { mut v => v.image_styled("i", ui.Size.new(whole.w, whole.h), image, if whole == at { style } else { ui.StyleId.none() }) }
+                }
+            }
+        }
+        i += 1
+    }
+    i = from
+    while i < to {
+        if marks[i].shape.rank() != 2 {
+            i += 1
+            continue
+        }
+        // One canvas holds 256 strokes and 128 triangles.
+        let first = i
+        let count: u64 = 0
+        while i < to && count < 120 {
+            if marks[i].shape is .Stroke(_) | .Triangle { .. } { count += 1 }
+            i += 1
+        }
+        if count > 0 { v.canvas_static("c${first}", ui.Size.new(clip.w, clip.h)) { mut c => draw_strokes(mut c, marks, first, i, clip) } }
+    }
+}
+
+fn draw_strokes(mut c: ui.canvas.Ctx, marks: [Mark], from: u64, to: u64, clip: ui.Rect) {
+    for i in from..to {
+        match marks[i].shape {
+            .Stroke(l) => c.line(point(l.a, clip), point(l.b, clip), ui.canvas.StrokeStyle { width: l.width, ink: l.color, caps: ui.CAP_ROUND })
+            .Triangle { a, b, c: third, color } => c.tri_solid(point(a, clip), point(b, clip), point(third, clip), color, 0)
+            .Fill { .. } | .Text { .. } | .Picture { .. } => {}
+        }
+    }
+}
+
+fn point(p: (f32, f32), clip: ui.Rect) -> ui.canvas.Pt { ui.canvas.Pt { x: p.0 - clip.x, y: p.1 - clip.y } }
+
+/// Translates an event of `pkg/ui`.
+pub fn translate(move e: ui.InputEvent) -> ui.Reply<Send> {
+    let event: Event = match e.kind {
+        .Down { button, clicks } => .Down { button, clicks }
+        .Move => .Move
+        .Up { button } => .Up { button }
+        .Cancel => .Up { button: .Left }
+        .Leave => .Leave
+        .Wheel { dx, dy, .. } => .Wheel { dx, dy }
+        .Key { key, .. } => .Key { key, mods: e.mods }
+        .Text { text } => .Text(text)
+        .Composing { text, caret } => .Compose { text, caret }
+        _ => return .Pass
+    }
+    .Send(.Input(Input { event, x: e.x, y: e.y, mods: e.mods }))
+}

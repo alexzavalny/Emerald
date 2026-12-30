@@ -1,0 +1,49 @@
+/// The way events take through `pkg/ui` to the interface.
+namespace emerald
+
+struct Echo { gui: Gui, got: Vec<str> = [] }
+
+fn echo_draw(e: Echo, mut v: ui.View<Send>) { e.gui.view(mut v) }
+
+fn echo_on(mut e: Echo, move m: Send, move c: ui.Cmds<Send>) -> ui.Cmds<Send> {
+    let out = c
+    focus_page(m, mut out)
+    match move m {
+        .Input(i) => match i.event {
+            .Move => {}
+            .Down { .. } => e.got.push("down ${i.x} ${i.y}")
+            .Up { .. } => e.got.push("up")
+            .Key { .. } => e.got.push("key")
+            .Text(s) => e.got.push("text ${s}")
+            _ => {}
+        }
+        .Press { x, y } => e.got.push("press ${x} ${y}")
+        _ => {}
+    }
+    out
+}
+
+test "the drawing takes the pointer, and VoiceOver presses the names" {
+    let e = Echo { gui: Gui {} }
+    e.gui.begin(Input { event: .None }, 1.0)
+    let r = e.gui.click(id("one"), ui.Rect.new(20.0, 20.0, 60.0, 30.0))
+    e.gui.name(r, "One")
+    e.gui.end()
+    let scene = ui.Scene.open<Send>(64, 1280.0, 820.0)
+    let shell = ui.Window.headless(.Dark)
+    let text = ui.OutlineText {}
+    let _ = scene.step_with(e, mut shell, text, echo_draw)
+    let name = ui.key("all").child("names").child("name${id("one")}").child("button")
+    scene.input_with(mut e, .Activate { id: name }, echo_draw, echo_on)
+    scene.input_with(mut e, .Key { key: .Enter }, echo_draw, echo_on)
+    assert std.text.join(e.got, ",") == "press 50.0 35.0,key"
+    e.got = []
+    scene.input_with(mut e, .Down { x: 50.0, y: 35.0 }, echo_draw, echo_on)
+    scene.input_with(mut e, .Up { x: 50.0, y: 35.0 }, echo_draw, echo_on)
+    scene.input_with(mut e, .Key { key: .Tab }, echo_draw, echo_on)
+    scene.input_with(mut e, .Key { key: .Escape }, echo_draw, echo_on)
+    assert std.text.join(e.got, ",") == "down 50.0 35.0,up,key,key"
+    let _ = scene.step_with(e, mut shell, text, echo_draw)
+    // No ring around the page.
+    assert scene.slab.shown.focus_anchor == ui.NO_NODE
+}

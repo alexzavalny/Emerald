@@ -1,0 +1,196 @@
+/// One editable block of a note. The Markdown marker stays in `prefix`, its content in `text`.
+namespace emerald.core
+
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    Text,
+    Heading(u64),
+    Bullet,
+    Number,
+    Task(bool),
+    Quote,
+    Code,
+    Divider,
+    Image,
+    Live,
+    Table,
+}
+
+@derive(Eq)
+pub struct Block {
+    pub prefix: str = "",
+    pub text: str = "",
+    /// Set for tables. `text` keeps the original spelling until the first edit.
+    pub table: Option<Table> = .None,
+    /// View state travels with the block through edits and moves, never into Markdown.
+    pub folded: bool = false,
+}
+
+fn is_blank(b: u8) -> bool { b == ' ' || b == '\t' }
+
+/// Bytes of the Markdown marker at the start of `s`, which has no indentation.
+fn marker_len(s: str) -> u64 {
+    if s.len() < 2 { return 0 }
+    let first = s.byte(0)
+    if (first == '-' || first == '*') && s.len() >= 6 {
+        for mark in ["[ ] ", "[x] ", "[X] "] { if s.byte(1) == ' ' && std.text.matches_at(s, 2, mark) { return 6 } }
+    }
+    if (first == '-' || first == '*' || first == '+' || first == '>') && s.byte(1) == ' ' { return 2 }
+    let hashes = run_of(s, '#')
+    if hashes >= 1 && hashes <= 6 && hashes < s.len() && s.byte(hashes) == ' ' { return hashes + 1 }
+    if cut(s, ". ") is .Some(p) && digits(p.0) { return p.0.len() + 2 }
+    0
+}
+
+pub fn Block.parse(line: str) -> Block {
+    let blank = std.text.skip_bytes(line, 0, is_blank)
+    let at = blank + marker_len(line[blank..])
+    Block { prefix: line[..at].clone(), text: line[at..].clone() }
+}
+
+pub fn Block.from_table(move prefix: str, move table: Table) -> Block {
+    Block { text: table.markdown(prefix), prefix, table: .Some(table) }
+}
+
+pub fn Block.indent(b: Block) -> view str { b.prefix[..std.text.skip_bytes(b.prefix, 0, is_blank)] }
+
+pub fn Block.kind(b: Block) -> Kind {
+    if b.table.is_some() { return .Table }
+    let p = b.prefix[b.indent().len()..]
+    if p.starts_with("#") { return .Heading(p.len() - 1) }
+    if p.contains("[") { return .Task(!p.contains("[ ]")) }
+    if p.starts_with(">") { return .Quote }
+    if p.ends_with(". ") { return .Number }
+    if !p.is_empty() { return .Bullet }
+    if b.text.starts_with("```") { return .Code }
+    if b.text == "---" { return .Divider }
+    if b.image().is_some() {
+        return if LiveRef.parse(b.text).is_some() { .Live } else { .Image }
+    }
+    .Text
+}
+
+/// The target of a line that is only a picture.
+pub fn Block.image(b: Block) -> Option<view str> {
+    let rest = after(b.text, "![") ?? return .None
+    let inside = before(rest, ")") ?? return .None
+    let parts = cut(inside, "](") ?? return .None
+    .Some(parts.1)
+}
+
+fn is_reference_byte(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '-' }
+
+/// Splits a trailing ` ^id` off the text.
+pub fn Block.reference(b: Block) -> Option<(view str, view str)> {
+    if b.table.is_some() { return .None }
+    let parts = cut_last(b.text, " ^") ?? return .None
+    if parts.1.is_empty() { return .None }
+    let end = std.text.skip_bytes(parts.1, 0, is_reference_byte)
+    if end == parts.1.len() { .Some(parts) } else { .None }
+}
+
+pub fn Block.label(b: Block) -> view str {
+    if b.reference() is .Some(r) { r.0 } else { b.text[..] }
+}
+
+pub fn Block.fold_key(b: Block) -> u64 { std.hash.wyhash(b.text, std.hash.wyhash(b.prefix, 0)) }
+
+pub fn Block.convert(mut b: Block, marker: str) {
+    let indent = b.indent().to_owned()
+    let kind = b.kind()
+    if kind == .Code {
+        let body: Option<str> = if cut(b.text, "\n") is .Some(p) { .Some((before(p.1, "\n```") ?? p.1).to_owned()) } else { .None }
+        if move body is .Some(t) { b.text = t }
+    } else if kind == .Divider {
+        b.text = ""
+    }
+    b.prefix = indent
+    if marker == "---" {
+        if b.text.is_empty() { b.text = "---" }
+    } else if marker == "```" {
+        b.text = "```\n${b.text}\n```"
+    } else {
+        b.prefix.push(marker)
+    }
+}
+
+/// Turns a marker typed at the start of the text into the block's type.
+/// Returns how many characters left the text.
+pub fn Block.autocomplete(mut b: Block) -> u64 {
+    if b.kind() == .Bullet && (b.text == "[ ] " || b.text == "[x] " || b.text == "[X] ") {
+        b.prefix.push(b.text)
+        b.text = ""
+        return 4
+    }
+    if b.indent().len() != b.prefix.len() { return 0 }
+    if b.text == "[] " || b.text == "[ ] " {
+        let n = b.text.len()
+        b.convert("- [ ] ")
+        b.text = ""
+        return n
+    }
+    let parsed = Block.parse(b.text)
+    if parsed.indent().len() == parsed.prefix.len() { return 0 }
+    b.prefix.push(parsed.prefix)
+    b.text = parsed.text.clone()
+    std.text.char_count(parsed.prefix)
+}
+
+pub fn Block.toggle(mut b: Block) {
+    let done = b.kind() == .Task(true)
+    let at = b.prefix.find("[") ?? return
+    b.prefix = "${b.prefix[..at]}${if done { "[ ]" } else { "[x]" }}${b.prefix[at + 3..]}"
+}
+
+pub fn Block.next_prefix(b: Block) -> str {
+    match b.kind() {
+        .Task(_) => "${b.indent()}- [ ] "
+        .Bullet | .Quote => b.prefix.clone()
+        .Number => {
+            let digits_only = std.text.trim_matches(b.prefix, " \t.")
+            let n = std.num.parse_u64(digits_only) ?? 0
+            "${b.indent()}${if n == std.u64.MAX { n } else { n + 1 }}. "
+        }
+        .Text | .Heading(_) | .Code | .Divider | .Image | .Live | .Table => b.indent().to_owned()
+    }
+}
+
+pub fn parse(input: str) -> Vec<Block> {
+    let lines = std.text.split_views(input, "\n")
+    let blocks: Vec<Block> = []
+    let i: u64 = 0
+    while i < lines.len() {
+        let b = Block.parse(lines[i])
+        i += 1
+        let kind = b.kind()
+        if kind == .Code {
+            while i < lines.len() {
+                b.text.push("\n")
+                b.text.push(lines[i])
+                i += 1
+                if std.text.trim_view(lines[i - 1]) == "```" { break }
+            }
+        } else if kind == .Text {
+            if Table.parse(b.text, lines[i..]) is .Some(found) {
+                for n in 0..found.1 { b.text.push("\n"); b.text.push(lines[i + n]) }
+                i += found.1
+                b.table = .Some(found.0.clone())
+            }
+        }
+        blocks.push(b)
+    }
+    blocks
+}
+
+/// The Markdown of `blocks`, without a line break at the end.
+pub fn markdown(blocks: [Block]) -> str {
+    let out = std.text.Builder.new()
+    let started = false
+    for b in blocks {
+        if started { out.push_byte('\n') }
+        started = true
+        out.push_str(b.prefix)
+        out.push_str(b.text)
+    }
+    out.finish()
+}

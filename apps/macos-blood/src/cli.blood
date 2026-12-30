@@ -1,0 +1,226 @@
+/// The `emerald` command, for scripts and agents.
+namespace emerald.cli
+
+const HELP: str = """
+Read and edit the notes in your Emerald vault.
+
+Usage: emerald [--vault DIR] COMMAND
+
+  list [FOLDER]           Print note paths
+  search WORDS...         Print matching notes as PATH<tab>PREVIEW, best first (up to 50)
+  read NOTE               Print a note's Markdown
+  links NOTE              Print links from (->) and to (<-) a note
+  create NOTE [TEXT]      Create a note. Fails if it exists
+  append NOTE TEXT        Add text on a new line at the end
+  edit NOTE OLD NEW       Replace OLD, which must occur exactly once
+  set NOTE KEY [VALUE]    Set a property, or remove it when VALUE is omitted
+  move NOTE NEW_PATH      Rename or move a note. Links to it are updated
+  trash NOTE              Move a note to the vault's .trash folder
+
+NOTE is a path in the vault or a unique title. The .md ending is optional.
+Pass - as TEXT, OLD, NEW or VALUE to read it from standard input.
+Without --vault, commands use the vault last opened in the app.
+Exit status: 0 done, 1 failed (reason on standard error).
+"""
+
+fn wrong(message: str) -> emerald.core.Fail { emerald.core.Fail { message: message.clone() } }
+
+/// Finds a note by path or unique title.
+fn find(idx: emerald.core.Index, text: str) -> str fails { emerald.core.Fail } {
+    let name = text.trim()
+    if idx.has(name) { return name }
+    if idx.has("${name}.md") { return "${name}.md" }
+    let wanted = (if emerald.core.before(name, ".md") is .Some(s) { s.to_owned() } else { name }).lower()
+    let matches: Vec<str> = [n.path.clone() for n in idx.notes if emerald.core.title(n.path).to_owned().lower() == wanted]
+    if matches.len() == 1 { return matches[0].clone() }
+    if matches.is_empty() { fail wrong("No note named \"${name}\". Try: emerald search") }
+    fail wrong("Several notes are named \"${name}\". Use a path:\n${std.text.join(matches, "\n")}")
+}
+
+fn arity_ok(command: str, n: u64) -> bool fails { emerald.core.Fail } {
+    match command {
+        "list" => n <= 2
+        "search" => n >= 2
+        "read" | "links" | "trash" => n == 2
+        "create" => n == 2 || n == 3
+        "append" | "move" => n == 3
+        "edit" => n == 4
+        "set" => n == 3 || n == 4
+        _ => fail wrong("Unknown command \"${command}\". Try: emerald --help")
+    }
+}
+
+/// Runs a command and returns what it prints. `stdin` gives standard input when an argument is `-`.
+pub fn execute(words: Vec<str>, saved_root: str, stdin: || -> str) -> str needs { std.sys.Fs, std.sys.Clock } fails { emerald.core.Fail } {
+    let args = words.clone()
+    let place = saved_root.clone()
+    if args.len() > 0 && args[0] == "--vault" {
+        if args.len() < 2 { fail wrong("--vault needs a folder") }
+        place = args[1].clone()
+        args = args[2..].to_vec()
+    }
+    if args.is_empty() || args[0] == "help" || args[0] == "--help" || args[0] == "-h" || (args.len() > 1 && args[1] == "--help") { return HELP.clone() }
+    if !arity_ok(args[0], args.len())? { fail wrong("Wrong number of arguments for ${args[0]}. Quote text with spaces. Try: emerald --help") }
+    let root = std.sys.Fs.resolve(place) ?? fail wrong("No vault at ${place}. Pass --vault DIR")
+    if !emerald.is_dir(root) { fail wrong("No vault at ${place}. Pass --vault DIR") }
+    if args[0] == "create" || args[0] == "append" || args[0] == "edit" || args[0] == "set" {
+        let used = false
+        for i in 2..args.len() {
+            if args[i] != "-" { continue }
+            if used { fail wrong("Only one argument can come from standard input") }
+            args[i] = stdin()
+            used = true
+        }
+    }
+    command(root, emerald.core.Index.scan(root), args)?
+}
+
+fn command(root: str, idx: emerald.core.Index, args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Clock } fails { emerald.core.Fail } {
+    let out = ""
+    match args[0].clone() {
+        "list" => {
+            let dir = if args.len() > 1 { args[1].clone() } else { "" }
+            while dir.ends_with("/") { dir = dir[..dir.len() - 1].clone() }
+            if !dir.is_empty() && !emerald.core.contains_path(idx.folders, dir) { fail wrong("No folder named \"${dir}\"") }
+            for n in idx.notes { if dir.is_empty() || n.path.starts_with("${dir}/") { out.push("${n.path}\n") } }
+            return out
+        }
+        "search" => {
+            let query = std.text.join(args[1..].to_vec(), " ")
+            if query.trim().is_empty() { fail wrong("Enter words to search for") }
+            let hits = idx.search(query)
+            for i in 0..std.num.min(hits.len(), 50) {
+                if idx.note(hits[i].path) is .Some(note) {
+                    let preview = hits[i].preview(note)
+                    out.push("${hits[i].path}\t${preview.trim()}\n")
+                }
+            }
+            return out
+        }
+        "create" => {
+            let path = emerald.core.note_path(args[1])?
+            let text = if args.len() > 2 { args[2].clone() } else { "" }
+            try { emerald.core.create(root, path, std.bytes.of_str(text))? } catch { emerald.core.Fail { message, .. } => fail wrong("Cannot create ${path}. ${message}") }
+            return "${path}\n"
+        }
+        _ => {}
+    }
+    let path = find(idx, args[1])?
+    let note = idx.note(path) ?? fail wrong("No note named \"${path}\".")
+    let old = note.text.clone()
+    match args[0].clone() {
+        "read" => return old
+        "links" => return links(idx, path, [l.0.clone() for l in note.links])
+        "trash" => {
+            emerald.core.move_file(root, path, .None, false)?
+            return "${path}\n"
+        }
+        "move" => return rename(root, idx, path, emerald.core.note_path(args[2])?)?
+        _ => {}
+    }
+    let new = match args[0].clone() {
+        "append" => "${old}${endings(old, if old.is_empty() || old.ends_with("\n") { args[2] } else { "\n${args[2]}" })}"
+        "edit" => swap(path, old, endings(old, args[2]), endings(old, args[3]))?
+        _ => set(path, old, args[2], if args.len() > 3 { Option<str>.Some(args[3].clone()) } else { .None })?
+    }
+    // Fails instead of overwriting if the app saved this note in the meantime.
+    emerald.core.replace(emerald.core.checked(root, path)?, std.bytes.of_str(new), .Some(old))?
+    "${path}\n"
+}
+
+/// Text with the line endings of the note.
+fn endings(note: str, text: str) -> str {
+    let plain = text.replace("\r\n", "\n")
+    if note.contains("\r\n") { plain.replace("\n", "\r\n") } else { plain }
+}
+
+fn links(idx: emerald.core.Index, path: str, targets: Vec<str>) -> str {
+    let out = ""
+    let seen: Vec<str> = []
+    for target in targets {
+        if seen.contains(target) { continue }
+        seen.push(target.clone())
+        if idx.resolve(path, target) is .Some(to) { out.push("-> ${to}\n") } else { out.push("-> ${target} (missing)\n") }
+    }
+    for b in idx.backlinks(path) { out.push("<- ${b.0}\t${b.1.trim()}\n") }
+    out
+}
+
+fn rename(root: str, idx: emerald.core.Index, path: str, to: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { emerald.core.Fail } {
+    let moved = try { idx.move_item(root, path, .Some(to.clone()), false)? } catch { emerald.core.Fail { message, .. } => fail wrong("Cannot move to ${to}. ${message}") }
+    if moved.skipped > 0 { fail wrong("Moved to ${to}, but links in ${moved.skipped} note(s) were not updated because the files changed") }
+    "${to}\n"
+}
+
+fn swap(path: str, old: str, from: str, to: str) -> str fails { emerald.core.Fail } {
+    let n: u64 = if from.is_empty() { 0 } else { old.split(from).len() - 1 }
+    if n != 1 { fail wrong("OLD occurs ${n} times in ${path}. It must occur once") }
+    old.replace(from, to)
+}
+
+fn set(path: str, old: str, key: str, value: Option<str>) -> str fails { emerald.core.Fail } {
+    let parts = emerald.core.Properties.split(old)
+    let props = parts.0.clone()
+    if props.locked { fail wrong("${path} has complex properties. Use emerald edit") }
+    let clean: Option<str> = .None
+    if value is .Some(v) {
+        let text = v.clone()
+        while text.ends_with("\n") || text.ends_with("\r") { text = text[..text.len() - 1].clone() }
+        clean = .Some(text)
+    }
+    let broken = if clean is .Some(v) { v.contains("\n") || v.contains("\r") } else { false }
+    if broken || !emerald.core.valid_key(key) { fail wrong("Use a plain property name and a single-line value") }
+    let crlf = old.contains("\r\n")
+    props.set(key, clean, crlf)
+    props.join(old[parts.1..], crlf)
+}
+
+/// Runs a command on a test vault. A failure gives its message after "! ".
+fn run(words: [str], stdin: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let all: Vec<str> = ["--vault", "/v"]
+    for w in words { all.push(w.clone()) }
+    try { execute(all, "", || stdin.clone())? } catch { emerald.core.Fail { message, .. } => "! ${message}" }
+}
+
+test "the workflow of an agent" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/v")?
+        assert(run([], "").contains("Usage"))
+        assert run(["create", "Work/Plan", "-"], "See [[Ideas]] and [[Gone]]") == "Work/Plan.md\n"
+        assert(run(["create", "Work/Plan", "x"], "").starts_with("! "))
+        assert(run(["create", "../Out", "x"], "").starts_with("! "))
+        assert run(["create", "Ideas"], "") == "Ideas.md\n"
+        assert run(["list", "Work/"], "") == "Work/Plan.md\n"
+        assert(run(["search", "ideas"], "").contains("Work/Plan.md\tSee"))
+        assert run(["links", "plan"], "") == "-> Ideas.md\n-> Gone (missing)\n"
+        assert(run(["links", "Ideas"], "").starts_with("<- Work/Plan.md\t"))
+        assert run(["append", "plan", "- a\n- a"], "") == "Work/Plan.md\n"
+        assert(run(["edit", "plan", "- a", "b"], "").starts_with("! OLD occurs 2 times"))
+        assert(run(["edit", "plan", "", "b"], "").starts_with("! OLD occurs 0 times"))
+        assert run(["edit", "plan", "- a\n- a", "- b"], "") == "Work/Plan.md\n"
+        assert run(["set", "plan", "status", "Draft"], "") == "Work/Plan.md\n"
+        assert std.sys.Fs.read_text("/v/Work/Plan.md")? == "---\nstatus: \"Draft\"\n---\nSee [[Ideas]] and [[Gone]]\n- b"
+        assert run(["set", "plan", "status"], "") == "Work/Plan.md\n"
+        assert run(["read", "plan"], "") == "See [[Ideas]] and [[Gone]]\n- b"
+        assert(run(["set", "plan", "status", "a\nb"], "").starts_with("! "))
+        assert run(["create", "Home/Plan"], "") == "Home/Plan.md\n"
+        assert(run(["read", "plan"], "").contains("Home/Plan.md"))
+        assert(run(["move", "Home/Plan", "Work/Plan"], "").starts_with("! "))
+        assert run(["create", "Todo", "[[Home/Plan]]"], "") == "Todo.md\n"
+        assert run(["move", "Home/Plan", "Home/Chores"], "") == "Home/Chores.md\n"
+        assert std.sys.Fs.read_text("/v/Todo.md")? == "[[Home/Chores]]"
+        assert run(["trash", "chores"], "") == "Home/Chores.md\n"
+        assert(run(["read", "chores"], "").starts_with("! No note"))
+        assert std.sys.Fs.list("/v/.trash")?.len() == 1
+    }
+}
+
+test "edits keep Windows line endings" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/v")?
+        std.sys.Fs.write("/v/A.md", b"one\r\ntwo".to_vec())?
+        assert run(["append", "A", "three\nfour"], "") == "A.md\n"
+        assert run(["edit", "A", "two\nthree", "2\n3"], "") == "A.md\n"
+        assert std.sys.Fs.read_text("/v/A.md")? == "one\r\n2\r\n3\r\nfour"
+    }
+}

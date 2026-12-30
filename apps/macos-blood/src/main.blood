@@ -1,0 +1,312 @@
+/// Emerald, a Markdown notebook. This file opens the window and connects it to the app.
+namespace emerald
+
+const APP: str = "Emerald"
+const WORKERS: u64 = 8
+
+/// What the main loop holds between turns.
+struct Stage {
+    gui: Gui,
+    app: App,
+    inbox: Vec<Input> = [],
+    resources: str,
+    start: u64,
+    size: ui.Size = ui.Size.new(1280.0, 820.0),
+    focused: bool = true,
+    dirty: bool = true,
+    close: bool = false,
+    quit: bool = false,
+    ready: bool = false,
+    /// When to run again, in seconds since the start.
+    wake_at: Option<f64> = .None,
+    /// Every picture on the graphics card.
+    images: Vec<ui.ImageId> = [],
+    title: str = "",
+}
+
+fn Stage.now(s: Stage) -> f64 needs { std.sys.Clock } { (std.sys.Clock.now() - s.start).to_f64() / 1e9 }
+
+fn Stage.pass(mut s: Stage, move input: Input, now: f64) needs { Mac, std.sys.Fs, std.sys.Clock } {
+    s.gui.begin(input, now)
+    s.app.run(mut s.gui)
+    s.gui.end()
+}
+
+/// Runs the interface for everything that happened, and once more to settle.
+fn Stage.step(mut s: Stage, now: f64) needs { Mac, std.sys.Fs, std.sys.Clock } {
+    s.dirty = false
+    s.gui.size = s.size
+    s.gui.active_window = s.focused
+    if s.app.theme_changed {
+        s.app.theme_changed = false
+        Mac.set_look(if s.app.prefs.light is .Some(light) { if light { 1u32 } else { 2u32 } } else { 0u32 })
+    }
+    let light = s.app.prefs.light ?? (Mac.system_dark() == 0)
+    if s.gui.c.light != light { s.gui.c = Palette.new(light) }
+    let events = std.mem.replace(mut s.inbox, [])
+    for e in move events { s.pass(e, now) }
+    let runs: u64 = 0
+    loop {
+        s.pass(Input { event: .None, mods: s.gui.mods }, now)
+        runs += 1
+        if !s.gui.redo || runs == 4 { break }
+    }
+    let due = s.app.settle(s.focused)
+    s.wake_at = due
+    if s.gui.wake_at > 0.0 { s.wake_at = .Some(if due is .Some(at) { std.num.min(at, s.gui.wake_at) } else { s.gui.wake_at }) }
+}
+
+/// Collects new work for the background.
+fn Stage.work(mut s: Stage) -> Vec<Task> {
+    let tasks: Vec<Task> = []
+    if s.app.scan_wanted {
+        s.app.scan_wanted = false
+        tasks.push(.Scan { no: s.app.scan_no, root: s.app.prefs.root.clone() })
+    }
+    for path in std.mem.replace(mut s.app.pictures.wanted, []) { tasks.push(.Picture { root: s.app.prefs.root.clone(), path: path.clone() }) }
+    let jobs = std.mem.replace(mut s.app.live.jobs, [])
+    for job in move jobs {
+        let service = s.app.live.service.for_worker()
+        match move job {
+            .Fetch { key, provider, id, force } => tasks.push(.Fetch { service, key, provider, id, force })
+            .Search { key, provider, query } => tasks.push(.Search { service, key, provider, query })
+        }
+    }
+    let rows = s.app.live.new_flags()
+    if !rows.is_empty() { tasks.push(.Flags { path: "${s.resources}/flags32.png", rows }) }
+    let panel = std.mem.replace(mut s.app.panel, .None)
+    if move panel is .Some(p) {
+        let job = std.mem.replace(mut p.job, .None)
+        if job is .Some(j) { tasks.push(.Generate { key: j.0.clone(), prompt: j.1.clone(), block: j.2.clone() }) }
+        s.app.panel = .Some(p)
+    }
+    tasks
+}
+
+fn Stage.upload(mut s: Stage, picture: Bitmap, load: |Bitmap| -> Option<ui.ImageId>) -> Option<ui.ImageId> {
+    let image = load(picture)
+    if image is .Some(new) { s.images.push(new) }
+    image
+}
+
+/// Takes one result of the background workers. `load` puts a picture on the graphics card.
+fn Stage.accept(mut s: Stage, move done: Done, now: f64, load: |Bitmap| -> Option<ui.ImageId>) needs { std.sys.Fs } {
+    s.dirty = true
+    match move done {
+        .Scan { no, idx } => s.app.accept_scan(no, idx)
+        .Picture { path, picture } => {
+            let image = s.upload(picture, load)
+            s.app.pictures.arrived(path, if image is .Some(i) { .Shown { image: i, w: picture.w.to_f32(), h: picture.h.to_f32() } } else { .Failed { message: "This image cannot be shown." } })
+        }
+        .NoPicture { path, message } => s.app.pictures.arrived(path, .Failed { message })
+        .Card { key, card, ttl } => s.app.live.card_arrived(key, card, ttl, now)
+        .Art { key, picture } => if s.upload(picture, load) is .Some(image) { s.app.live.art_arrived(key, image) }
+        .Fetched { key, error } => s.app.live.finished(key, error, now)
+        .Found { key, hits, error } => s.app.live.searched(key, hits, error, now)
+        .Flag { row, picture } => if s.upload(picture, load) is .Some(image) { s.app.live.flags.push((row, image)) }
+        .Reply { text, error } => {
+            let panel = std.mem.replace(mut s.app.panel, .None)
+            if move panel is .Some(p) {
+                p.arrived(text, error)
+                s.app.panel = .Some(p)
+            }
+        }
+    }
+}
+
+/// Applies to the window what the interface asked for.
+fn Stage.dress(mut s: Stage, mut r: ui.app.Runner<ui.app.Main, Send>) needs { Mac, ui.WindowHost } {
+    Mac.dress_window()
+    let cursor: ui.PointerCursor = match s.gui.cursor { .Arrow => .Default, .Hand | .Grab => .Pointer, .Text => .Text, .Columns => .ResizeEW }
+    let caret = if s.gui.caret is .Some(at) { ui.ImeCursor.at(at, 0, 0) } else { ui.ImeCursor.inactive() }
+    let unused: Vec<ui.ImageId> = [i for i in s.images if !s.app.holds(i)]
+    s.images.retain { i => !unused.contains(i) }
+    let _ = r.with_window(ui.app.MAIN) { mut w =>
+        let _ = w.set_cursor(cursor)
+        let _ = w.set_ime_cursor(caret)
+        for i in unused { w.release_image(i) }
+    }
+}
+
+/// Hidden in the window itself, but macOS shows it in Mission Control and the Window menu.
+fn Stage.name(s: Stage) -> str { if s.app.prefs.current.is_empty() { APP.clone() } else { emerald.core.title(s.app.prefs.current).to_owned() } }
+
+fn Stage.shell(s: Stage, mut sh: ui.app.Shell<ui.app.Main, Send>) needs { Mac } {
+    let light = s.gui.c.light
+    sh.window_with(ui.app.MAIN, s.name(), ui.app.WindowSpec {
+        theme: if light { .Light } else { .Dark }
+        kind: .Standard { initial_size: s.size, min: .Some(ui.Size.new(740.0, 480.0)), toolbar: .Unified { sidebar_w: 242.0 }, close: .Ask, tabbed: true }
+    })
+    sh.on_change { info => .Window { w: info.w, h: info.h, focused: info.focused } }
+    sh.on_close(.Close)
+    sh.on_quit(.Quit)
+    sh.fd(Mac.wake_fd(), .Wake)
+    if s.gui.again { sh.frame() }
+    if s.wake_at is .Some(at) { sh.at("wake", s.start + (at * 1e9).to_u64(), .Tick) }
+}
+
+fn Stage.update(mut s: Stage, move m: Send) needs { Mac } {
+    s.dirty = true
+    match move m {
+        .Input(input) => {
+            let e = input
+            if e.event is .Key { key: .Char { ch }, mods } && ch > 127 { e.event = .Key { key: .Char { ch: Mac.latin(ch) }, mods } }
+            // Of several moves in a row only the last one counts.
+            let last = s.inbox.len()
+            if e.event is .Move && last > 0 && s.inbox[last - 1].event is .Move { s.inbox.truncate(last - 1) }
+            s.inbox.push(e)
+        }
+        .Press { x, y } => {
+            s.inbox.push(Input { event: .Move, x, y })
+            s.inbox.push(Input { event: .Down { button: .Left, clicks: 1 }, x, y })
+            s.inbox.push(Input { event: .Up { button: .Left }, x, y })
+        }
+        .Window { w, h, focused } => {
+            if w > 0.0 && h > 0.0 { s.size = ui.Size.new(w, h) }
+            // Other apps may have changed the files.
+            if focused && !s.focused && s.app.dirty.is_none() { s.ready = true }
+            s.focused = focused
+        }
+        .Close => s.close = true
+        .Quit => s.quit = true
+        .Wake => {
+            Mac.wake_clear()
+            if Mac.about() != 0 && s.app.dialog.is_none() && s.app.panel.is_none() && s.app.picker.is_none() { s.app.prompt(.About, "") }
+            let at: [f32; 2] = [0.0, 0.0]
+            let zoom = Mac.pinch(mut at)
+            if zoom != 1.0 { s.inbox.push(Input { event: .Pinch(zoom), x: at[0], y: at[1] }) }
+        }
+        .Tick => {}
+    }
+}
+
+fn run_window(move stage: Stage, tasks: std.sync.Channel<Task>, done: std.sync.Channel<Done>) needs { Mac, std.sys.Fs, std.sys.Clock, ui.WindowHost } {
+    let s = stage
+    let r = ui.app.Runner.open<ui.app.Main, Send>()
+    defer r.close()
+    for face in FACES { r.font(face, font_path(face)) }
+    s.app.refresh()
+    Mac.watch_pinch()
+    loop {
+        let open = r.next(mut s, { s, mut sh => s.shell(mut sh) }, { _, s, mut v =>
+            s.gui.view(mut v)
+        }, { mut s, move m, mut c =>
+            focus_page(m, mut c)
+            s.update(m)
+        })
+        loop {
+            let item = done.try_recv().ok() ?? break
+            let now = s.now()
+            s.accept(item, now) { p =>
+                let image: Option<ui.ImageId> = .None
+                r.with_window(ui.app.MAIN) { mut w => image = .Some(w.upload_image(p.rgba, p.w.to_u64(), p.h.to_u64())) }
+                image
+            }
+        }
+        if s.ready {
+            s.ready = false
+            s.app.refresh()
+        }
+        let due = if s.wake_at is .Some(at) { s.now() >= at } else { false }
+        if s.dirty || due || s.gui.again {
+            s.step(s.now())
+            for t in move s.work() { let _ = tasks.send(t).is_ok() }
+            s.dress(mut r)
+            r.invalidate(ui.app.MAIN)
+            if s.gui.again { r.wake_now() }
+        }
+        if s.close && !s.quit {
+            s.close = false
+            if s.app.finish() { return }
+            s.dirty = true
+            r.wake_now()
+        }
+        if s.quit || !open {
+            if !s.app.finish() { s.app.rescue() }
+            return
+        }
+    }
+}
+
+/// The real path of a file or folder, or the text itself when nothing is there.
+fn resolved(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.resolve(path) ?? path.clone() }
+
+/// Settles which vault and note to open first.
+fn open_app(home: str, resources: str, target: Option<str>) -> App needs { std.sys.Fs } {
+    let config = "${home}/Library/Application Support/${APP}"
+    let key = (try std.sys.Fs.read_text("${config}/omdb.key")).ok() ?? ""
+    let api = ((try std.sys.Fs.read_text("${config}/chess-results.url")).ok() ?? "").trim()
+    while api.ends_with("/") { api = api[..api.len() - 1].clone() }
+    let service = emerald.live.Service { dir: "${home}/Library/Caches/${APP}/LiveBlocks", key: key.trim(), chess_api: api }
+    if target is .Some(path) {
+        let full = resolved(path)
+        let prefs = if is_dir(full) { Prefs { root: full } } else { Prefs { root: emerald.core.folder(full).to_owned(), current: emerald.core.file_name(full).to_owned() } }
+        return App.new(prefs, "", service)
+    }
+    let prefs = load_prefs(config)
+    let error = ""
+    if prefs.root.is_empty() {
+        prefs.root = "${home}/Documents/Emerald"
+        if !(std.sys.Fs.exists(prefs.root) ?? true) {
+            try { seed(prefs.root, resources)? } catch { emerald.core.Fail { message, .. } => error = "Could not create the starter notes. ${message}" }
+        }
+        if std.sys.Fs.exists("${prefs.root}/${emerald.core.HOME}") ?? false {
+            prefs.current = emerald.core.HOME.clone()
+            prefs.favorites = ["Ideas.md", emerald.core.HOME.clone()]
+            prefs.collapsed = ["Journal", "Projects"]
+        }
+    }
+    prefs.root = resolved(prefs.root)
+    let app = App.new(prefs, config, service)
+    app.error = error
+    app
+}
+
+fn read_stdin() -> str needs { std.sys.Stdio } {
+    let bytes = std.sys.Stdio.read_all_bytes(1 << 28) ?? return ""
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+/// Runs `emerald cli ...` and gives the exit status.
+fn command_line(home: str, words: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let saved = load_prefs("${home}/Library/Application Support/${APP}").root
+    let root = if saved.is_empty() { "${home}/Documents/Emerald" } else { saved }
+    try {
+        let out = emerald.cli.execute(words, root, || read_stdin())?
+        // The reader may close early, as in `emerald list | head`.
+        let _ = std.sys.Stdio.write_out_or_broken_pipe(std.bytes.of_str(out)) ?? false
+        0u8
+    } catch {
+        emerald.core.Fail { message, .. } => {
+            std.sys.Stdio.eprintln("emerald: ${message}")
+            1u8
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let args = std.os.args()
+    let home = std.os.env("HOME") ?? ""
+    if args.len() > 0 && args[0] == "cli" { return command_line(home, args[1..].to_vec()) }
+    provide { std.tasks.PoolTasks, ui.WindowHost, Mac } {
+        // Finder may add an argument such as -psn_0_1234.
+        let target: Option<str> = if args.len() > 0 && !args[0].starts_with("-") { .Some(args[0].clone()) } else { .None }
+        let resources = taken_text(Mac.resources()) ?? ""
+        let app = open_app(home, resources, target)
+        let gui = Gui { c: Palette.new(false), still: Mac.reduce_motion() != 0 }
+        let tasks = std.sync.Channel.unbounded<Task>()
+        let done = std.sync.Channel.unbounded<Done>()
+        let gate = std.sync.Mutex.new(0u64)
+        scope {
+            let crew = [fork { work(tasks, done, gate) } for _ in 0..WORKERS]
+            run_window(Stage { gui, app, resources, start: std.sys.Clock.now() }, tasks, done)
+            Mac.quit()
+            std.sync.Channel.close(tasks)
+            for t in move crew { t.join_ok() }
+        }
+        std.sync.Channel.release(tasks)
+        std.sync.Channel.release(done)
+        let _ = std.sync.Mutex.into_inner(gate)
+    }
+    0u8
+}

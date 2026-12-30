@@ -49,6 +49,7 @@ struct FolderView: View {
     @State private var query = ""
     @State private var filter = CollectionFilter.files
     @State private var choosing = false
+    @State private var liveSettings = false
     private enum Prompt: String {
         case note = "New note", folder = "New folder", rename = "Rename or move"
     }
@@ -66,10 +67,13 @@ struct FolderView: View {
         browser
         .navigationTitle(isRoot ? library.name : (folder as NSString).lastPathComponent)
         .toolbar { controls }
+        .sheet(isPresented: $liveSettings) {
+            NavigationStack { LiveSettings() }
+        }
         .alert(prompt.rawValue, isPresented: $naming) {
             promptButtons
         } message: {
-            if selected != nil { Text("Enter a vault-relative path. Existing links will keep their original targets.") }
+            if selected != nil { Text("Enter a vault-relative path. Links to it are updated.") }
         }
         .alert("Move “\(selected?.name ?? "")” to Trash?", isPresented: $deleting) {
             Button("Cancel", role: .cancel) {}
@@ -117,6 +121,7 @@ struct FolderView: View {
             if isRoot {
                 ToolbarItem(placement: .topBarLeading) {
                     Menu("Vault", systemImage: "ellipsis.circle") {
+                        Button("Live Block Settings", systemImage: "rectangle.stack") { liveSettings = true }
                         Button("Choose vault folder…", systemImage: "folder") { choosing = true }
                         if library.isExternal || library.vault == nil {
                             Button("Use on-device vault", systemImage: "iphone") {

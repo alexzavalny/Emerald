@@ -87,6 +87,13 @@ impl Properties {
         }
         (Self::default(), text)
     }
+    /// The picture above the title. Any other use of the name stays an ordinary property.
+    pub fn cover(&self) -> Option<&str> {
+        self.fields
+            .get("cover")
+            .map(String::as_str)
+            .filter(|path| crate::vault::is_image(path) && !path.contains(':'))
+    }
     pub fn lines(&self) -> usize {
         self.raw.lines().count()
     }

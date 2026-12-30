@@ -1,0 +1,54 @@
+/// Downloaded cards and pictures, one folder for each provider.
+namespace emerald.live
+
+pub struct Cache { dir: str, provider: emerald.core.Provider }
+
+const MAX_FILE: u64 = 4194304
+const MAX_TOTAL: u64 = 134217728
+
+/// The contents and their age in seconds.
+fn Cache.read(c: Cache, name: str) -> Option<(Vec<u8>, u64)> needs { std.sys.Fs, std.sys.Clock } {
+    let path = "${c.dir}/${name}"
+    let st = std.sys.Fs.stat(path) ?? return .None
+    if st.len > MAX_FILE { return .None }
+    let age = std.sys.Clock.wall().ns - st.modified.ns
+    // A date in the future counts as old.
+    let seconds = if age < 0 { 99999999999 } else { age.to_u64() / 1000000000 }
+    .Some((std.sys.Fs.read(path) ?? return .None, seconds))
+}
+
+fn Cache.write(c: Cache, name: str, bytes: [u8]) needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all(c.dir) ?? return
+    std.sys.Fs.write_atomic("${c.dir}/${name}", bytes) ?? return
+    c.trim()
+}
+
+struct Stored { path: str, len: u64, modified: i64 }
+
+fn Cache.owns(c: Cache, name: str) -> bool {
+    let parts = emerald.core.cut(name, ".") ?? return false
+    let id = parts.0.to_owned()
+    let ext = parts.1.to_owned()
+    c.provider.valid(id.replace("-", "/")) && (ext == "jpg" || ext == "json" || ext == "webp")
+}
+
+/// Removes the oldest files once a folder grows past its limit. Unknown files stay.
+fn Cache.trim(c: Cache) needs { std.sys.Fs } {
+    let files: Vec<Stored> = []
+    let size: u64 = 0
+    let entries = std.sys.Fs.list(c.dir) ?? return
+    for item in entries {
+        if !c.owns(item.name) { continue }
+        let path = "${c.dir}/${item.name}"
+        let st = std.sys.Fs.stat(path) ?? continue
+        size += st.len
+        files.push(Stored { path, len: st.len, modified: st.modified.ns })
+    }
+    if size <= MAX_TOTAL { return }
+    files.sort_by_key { f => f.modified }
+    for f in files {
+        if size <= MAX_TOTAL { return }
+        let gone = try { std.sys.Fs.remove(f.path)?; true } catch { std.sys.IoError { .. } => false }
+        if gone { size -= f.len }
+    }
+}

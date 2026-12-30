@@ -1,0 +1,140 @@
+/// Markdown tables.
+namespace emerald.core
+
+@derive(Eq)
+pub struct Table {
+    /// Row zero is always the header.
+    pub rows: Vec<Vec<str>>,
+    /// The Markdown delimiter of each column.
+    pub delimiters: Vec<str>,
+}
+
+fn decode_cell(value: str) -> str { std.text.trim(value).replace("\\|", "|").replace("\\\\", "\\") }
+
+fn cells(whole: str) -> Option<Vec<str>> {
+    let line = std.text.trim_view(whole)
+    if !line.contains("|") || line.starts_with("```") { return .None }
+    let rest = if line.starts_with("|") { line[1..] } else { line[..] }
+    let row: Vec<str> = []
+    let from: u64 = 0
+    let i: u64 = 0
+    let wiki = false
+    while i < rest.len() {
+        let c = rest.byte(i)
+        if c == '\\' && i + 1 < rest.len() {
+            i += 1 + std.text.scalar_len(rest.byte(i + 1))
+            continue
+        }
+        if c == '[' && std.text.matches_at(rest, i, "[[") && rest[i..].contains("]]") {
+            wiki = true
+        } else if c == ']' && std.text.matches_at(rest, i, "]]") {
+            wiki = false
+        } else if c == '|' && !wiki {
+            row.push(decode_cell(rest[from..i]))
+            from = i + 1
+        }
+        i += 1
+    }
+    if from < rest.len() { row.push(decode_cell(rest[from..])) }
+    if !row.is_empty() && (from > 0 || line.starts_with("|")) { .Some(row) } else { .None }
+}
+
+fn delimiter_row(line: str, columns: u64) -> Option<Vec<str>> {
+    let parts = cells(line) ?? return .None
+    if parts.len() != columns { return .None }
+    for s in parts {
+        let a = after(s, ":") ?? s[..]
+        let dashes = before(a, ":") ?? a
+        if dashes.is_empty() || run_of(dashes, '-') != dashes.len() { return .None }
+    }
+    .Some(parts)
+}
+
+pub fn Table.blank() -> Table {
+    let row: Vec<str> = ["", "", ""]
+    Table { rows: [row.clone(), row.clone(), row], delimiters: ["---", "---", "---"] }
+}
+
+/// Reads a table that starts with `header`. Also returns how many of the `lines` after it belong to it.
+pub fn Table.parse(header: str, lines: [view str]) -> Option<(Table, u64)> {
+    if lines.len() == 0 { return .None }
+    let first = cells(header) ?? return .None
+    let columns = first.len()
+    let delimiters = delimiter_row(lines[0], columns) ?? return .None
+    let rows: Vec<Vec<str>> = [first]
+    let used: u64 = 1
+    while used < lines.len() {
+        let row = cells(lines[used]) ?? break
+        if row.len() != columns { break }
+        // Two table blocks may be adjacent after a move or duplication.
+        if used + 1 < lines.len() && delimiter_row(lines[used + 1], columns).is_some() { break }
+        rows.push(row)
+        used += 1
+    }
+    .Some((Table { rows, delimiters }, used))
+}
+
+pub fn Table.markdown(t: Table, indent: str) -> str {
+    let out = std.text.Builder.new()
+    push_row(mut out, t.rows[0])
+    out.push_byte('\n')
+    out.push_str(indent)
+    push_row(mut out, t.delimiters)
+    for i in 1..t.rows.len() {
+        out.push_byte('\n')
+        out.push_str(indent)
+        push_row(mut out, t.rows[i])
+    }
+    out.finish()
+}
+
+fn push_row(mut out: std.text.Builder, row: Vec<str>) {
+    out.push_byte('|')
+    for value in row {
+        out.push_byte(' ')
+        out.push_str(value.replace("\\", "\\\\").replace("|", "\\|"))
+        out.push_str(" |")
+    }
+}
+
+pub fn Table.columns(t: Table) -> u64 { t.delimiters.len() }
+
+pub fn Table.insert_row(mut t: Table, at: u64) {
+    let n = t.columns()
+    t.rows.insert(at, Vec.filled<str>(n, "")) ?? ()
+}
+
+pub fn Table.insert_column(mut t: Table, at: u64) {
+    t.delimiters.insert(at, "---") ?? ()
+    for row in mut t.rows { row.insert(at, "") ?? () }
+}
+
+pub fn Table.remove_column(mut t: Table, at: u64) {
+    let _ = t.delimiters.remove(at) ?? ""
+    for row in mut t.rows { let _ = row.remove(at) ?? "" }
+}
+
+/// Puts tab-separated text into the cells from row `r` and column `c`, growing the table to fit.
+pub fn Table.paste(mut t: Table, r: u64, c: u64, text: str) {
+    let row = r
+    for line in std.text.lines(text) {
+        if row == t.rows.len() { t.insert_row(row) }
+        let column = c
+        for value in line.split("\t") {
+            if column == t.columns() { t.insert_column(column) }
+            t.rows[row][column] = value.replace("\r", "")
+            column += 1
+        }
+        row += 1
+    }
+}
+
+pub fn Table.from_tsv(text: str) -> Table {
+    let t = Table { rows: [], delimiters: [] }
+    t.paste(0, 0, text)
+    t
+}
+
+pub fn Table.tsv(t: Table) -> str {
+    std.text.join([std.text.join(row, "\t") for row in t.rows], "\n")
+}

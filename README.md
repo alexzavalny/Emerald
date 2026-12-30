@@ -51,7 +51,7 @@ Zoom into a heading to work on just that section, or into a list item to see its
 
 ### macOS
 
-Build from source on a Mac with Xcode Command Line Tools and [Rust via rustup](https://rustup.rs/). Use the native Rust toolchain for your Mac.
+Build from source on a Mac with Xcode Command Line Tools and [Blood](https://github.com/anomalyco/blood) 0.0.26. The script looks for `blood` on your `PATH` and in `~/.blood/bin`.
 
 ```sh
 git clone https://github.com/alexzavalny/Emerald.git
@@ -96,12 +96,12 @@ Use `emerald --vault DIR` before a command to target another folder. Run `emeral
 
 ## Development
 
-Emerald shares a Rust core between the Mac editor, the CLI, and a SwiftUI app for iPhone and iPad.
+The Mac editor and CLI are written in Blood. The SwiftUI app for iPhone and iPad uses a Rust core.
 
 | Path | Responsibility |
 | --- | --- |
-| [crates/core](crates/core) | Markdown, vault files, properties, links, and search |
-| [apps/macos](apps/macos) | Mac editor and CLI |
+| [apps/macos-blood](apps/macos-blood) | Mac editor and CLI, in Blood |
+| [crates](crates) | Rust core for iOS: Markdown, vault files, links, search, and live blocks |
 | [apps/ios](apps/ios) | SwiftUI views and the UniFFI bridge to Rust |
 | [assets](assets) | Artwork and starter notes |
 | [scripts](scripts) | Build and installation scripts |
@@ -109,17 +109,13 @@ Emerald shares a Rust core between the Mac editor, the CLI, and a SwiftUI app fo
 <details>
 <summary><strong>Run and test on macOS</strong></summary>
 
-On Apple Silicon, if Rust defaults to Intel, select the native toolchain with `export RUSTUP_TOOLCHAIN=stable-aarch64-apple-darwin`.
-
 ```sh
-cargo run --locked --release
-cargo run --locked --release -- /path/to/vault
-cargo test --locked --release --workspace
-cargo test --locked --release large_vault -- --ignored --nocapture
-cargo clippy --locked --workspace --all-targets --release -- -D warnings
+sh scripts/bundle-macos.sh
+/Applications/Emerald.app/Contents/MacOS/Emerald /path/to/vault
+(cd apps/macos-blood && blood test)
 ```
 
-An explicit folder or Markdown file starts a temporary session and leaves the normal vault preference alone. Cargo builds the binary only. For every app build, run `sh scripts/bundle-macos.sh` and restart the installed copy. The script verifies the installed signature. If no Apple Development or Developer ID certificate is available, it signs ad hoc and Keychain may ask for access after each build.
+An explicit folder or Markdown file starts a temporary session and leaves the normal vault preference alone. For every app build, run `sh scripts/bundle-macos.sh` and restart the installed copy. The script verifies the installed signature. If no Apple Development or Developer ID certificate is available, it signs ad hoc and Keychain may ask for access after each build.
 
 </details>
 
@@ -135,4 +131,4 @@ open apps/ios/Emerald.xcodeproj
 
 The script generates the project and checks that the app and tests compile for a device. Choose your team under **Signing & Capabilities**, select your device, then press **⌘ R** to run or **⌘ U** to test.
 
-Edit [project.yml](apps/ios/project.yml) for project changes. Xcode rebuilds the Rust code on each build.
+Test the shared Rust code with `cargo test --locked --workspace`. Edit [project.yml](apps/ios/project.yml) for project changes. Xcode rebuilds the Rust code on each build.

@@ -1,0 +1,82 @@
+/// Saved table views over the properties of notes.
+namespace emerald.core
+
+/// Filter key for every property. `valid_key` refuses it, so no real property can collide.
+pub const ANY: str = "*"
+
+@derive(Eq, std.Json)
+pub struct View {
+    pub columns: Vec<str> = [],
+    pub folder: str = "",
+    pub filter: str = "",
+    pub contains: str = "",
+    /// Further [key, text] filters. Absent from files that have a single filter.
+    @std.Json(omit_empty)
+    pub more: Vec<Vec<str>> = [],
+    pub sort: str = "",
+    pub descending: bool = false,
+}
+
+pub fn value(note: Note, key: str) -> view str from { note } {
+    if key.is_empty() { title(note.path) } else { note.properties.get(key) ?? note.path[..0] }
+}
+
+/// Every property name in the vault, sorted.
+pub fn Index.keys(idx: Index) -> Vec<str> {
+    let out: Vec<str> = []
+    for note in idx.notes { for f in note.properties.fields { add_path(mut out, f.key) } }
+    out
+}
+
+fn has(text: str, q: str) -> bool { std.text.lower(text).contains(q) }
+
+fn matches(note: Note, key: str, q: str) -> bool {
+    if key != ANY { return has(value(note, key), q) }
+    for f in note.properties.fields { if has(f.key, q) || has(f.value, q) { return true } }
+    false
+}
+
+/// The filters that have a text to look for.
+pub fn View.filters(v: View) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = [(v.filter.clone(), v.contains.clone())]
+    for f in v.more { if f.len() == 2 { out.push((f[0].clone(), f[1].clone())) } }
+    out.retain { f => !f.1.is_empty() }
+    out
+}
+
+/// The paths of the matching notes, in order. Empty values always come last.
+pub fn View.rows(v: View, idx: Index) -> Vec<str> {
+    let filters: Vec<(str, str)> = [(f.0.clone(), std.text.lower(f.1)) for f in v.filters()]
+    let prefix = "${v.folder}/"
+    let rows: Vec<(str, str, f64)> = []
+    let numeric = !v.sort.is_empty()
+    for note in idx.notes {
+        if !v.folder.is_empty() && !note.path.starts_with(prefix) { continue }
+        let ok = true
+        for f in filters { ok = ok && matches(note, f.0, f.1) }
+        if !ok { continue }
+        let text = value(note, v.sort)
+        let number: Option<f64> = try std.num.parse_f64(text)
+        if number.is_none() && !text.is_empty() { numeric = false }
+        rows.push((note.path.clone(), std.text.lower(text), number ?? 0.0))
+    }
+    rows.sort_by { a, b =>
+        if a.1.is_empty() || b.1.is_empty() {
+            a.1.is_empty().cmp(b.1.is_empty())
+        } else if v.descending {
+            order(b, a, numeric)
+        } else {
+            order(a, b, numeric)
+        }
+    }
+    [r.0 for r in move rows]
+}
+
+fn order(a: (str, str, f64), b: (str, str, f64), numeric: bool) -> std.Ordering {
+    if !numeric { a.1.cmp(b.1) } else if a.2 < b.2 { .Less } else if a.2 > b.2 { .Greater } else { .Equal }
+}
+
+pub fn View.toggle(mut v: View, key: str) {
+    v.descending = v.sort == key && !v.descending
+    v.sort = key.clone()
+}

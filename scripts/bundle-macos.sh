@@ -1,16 +1,16 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/.."
-if [ -z "${RUSTUP_TOOLCHAIN:-}" ] && [ "$(uname -m)" = arm64 ] &&
-    rustup toolchain list | grep -q '^stable-aarch64-apple-darwin'; then
-    export RUSTUP_TOOLCHAIN=stable-aarch64-apple-darwin
-fi
-cargo build --locked --release -p emerald
+PATH=$HOME/.blood/bin:$PATH
+app=apps/macos-blood
 bundle=dist/Emerald.app
 mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources"
-cp Emerald.icns "$bundle/Contents/Resources/"
-cp apps/macos/Info.plist "$bundle/Contents/"
-cp target/release/emerald "$bundle/Contents/MacOS/Emerald.new"
+(cd "$app" && blood build emerald.main --release -o "../../$bundle/Contents/MacOS/Emerald.new")
+cp "$app/Info.plist" "$bundle/Contents/"
+# Shown in About.
+plutil -insert BloodVersion -string "$(cd "$app" && blood --version | awk '{print $2}')" "$bundle/Contents/Info.plist"
+cp Emerald.icns "$app/assets/Hack-Regular.ttf" "$app/assets/Hack-Regular-license.txt" \
+    assets/Alpine.png assets/welcome.md assets/shortcuts.md assets/flags/flags32.png "$bundle/Contents/Resources/"
 mv "$bundle/Contents/MacOS/Emerald.new" "$bundle/Contents/MacOS/Emerald"
 # Keychain ties access to the signature. An ad hoc one changes with every build and prompts again.
 identity=$(security find-identity -v -p codesigning | awk '/Apple Development|Developer ID Application/ {print $2; exit}')

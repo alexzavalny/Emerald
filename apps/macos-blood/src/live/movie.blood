@@ -1,0 +1,95 @@
+/// Movies from IMDb, by way of OMDb.
+namespace emerald.live
+
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+pub struct Movie {
+    @std.Json(rename: "imdbID")
+    id: str = "",
+    pub title: str = "",
+    pub year: str = "",
+    pub runtime: str = "",
+    pub genre: str = "",
+    pub director: str = "",
+    pub actors: str = "",
+    pub plot: str = "",
+    pub poster: str = "",
+    @std.Json(rename: "imdbRating")
+    pub rating: str = "",
+    @std.Json(rename: "Type")
+    category: str = "",
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+struct Found { search: Vec<Movie> = [], error: str = "" }
+
+fn decode_found(bytes: [u8]) -> Found fails { emerald.core.Fail } {
+    let found: Found = std.json.decode_bytes<Found>(bytes) ?? fail trouble("Invalid OMDb response.")
+    if found.error.is_empty() { return found }
+    fail trouble(match found.error {
+        "Invalid API key!" => "Check your OMDb key in Settings."
+        "Request limit reached!" => "OMDb request limit reached."
+        "Too many results." => "Try a more specific title."
+        _ => "No matching title found."
+    })
+}
+
+fn known(move s: str) -> str { if s == "N/A" { "" } else { s } }
+
+fn parse_movie(bytes: [u8], id: str) -> Movie fails { emerald.core.Fail } {
+    let _ = decode_found(bytes)?
+    let m: Movie = std.json.decode_bytes<Movie>(bytes) ?? fail trouble("Invalid movie details.")
+    if m.id != id || m.title.trim().is_empty() { fail trouble("Invalid movie details.") }
+    Movie {
+        id: m.id.clone(), title: m.title.clone(), category: m.category.clone(),
+        year: known(m.year.clone()), runtime: known(m.runtime.clone()), genre: known(m.genre.clone()),
+        director: known(m.director.clone()), actors: known(m.actors.clone()), plot: known(m.plot.clone()),
+        poster: known(m.poster.clone()), rating: known(m.rating.clone()),
+    }
+}
+
+/// The part of a link before its next `/`, `?`, `#` or `&`.
+fn segment(s: str) -> str {
+    let end: u64 = 0
+    while end < s.len() { 
+        let b = s.byte(end)
+        if b == '/' || b == '?' || b == '#' || b == '&' { break }
+        end += 1
+    }
+    s[..end].clone()
+}
+
+fn title_id(query: str) -> Option<str> {
+    let bare = query.replace("https://", "")
+    let id = if emerald.core.cut(bare, "/title/") is .Some(parts) {
+        if parts.0 != "www.imdb.com" && parts.0 != "imdb.com" && parts.0 != "m.imdb.com" { return .None }
+        segment(parts.1)
+    } else { query.clone() }
+    if emerald.core.Provider.Imdb.valid(id) { .Some(id) } else { .None }
+}
+
+fn Service.omdb(s: Service, param: str, value: str) -> Vec<u8> needs { emerald.Mac } fails { emerald.core.Fail } {
+    if !s.configured() { fail trouble("Add your OMDb key in Settings.") }
+    fetch("https://www.omdbapi.com/", [("apikey", s.key.clone()), (param.clone(), value.clone())], 512 << 10)?
+}
+
+fn Service.search_movies(s: Service, query: str) -> Vec<Hit> needs { emerald.Mac, std.sys.Fs } fails { emerald.core.Fail } {
+    let movies: Vec<Movie> = if title_id(query) is .Some(id) {
+        let bytes = s.omdb("i", id)?
+        let m = parse_movie(bytes, id)?
+        s.cache(.Imdb).write(card_file(id, "json"), bytes)
+        [m]
+    } else { decode_found(s.omdb("s", query)?)?.search }
+    [Hit { id: m.id.clone(), title: m.title.clone(), subtitle: "${m.year}  ·  ${m.category}" }
+        for m in movies if emerald.core.Provider.Imdb.valid(m.id) && !m.title.trim().is_empty()]
+}
+
+test "IMDb links and ids" {
+    for s in ["tt0133093", "https://www.imdb.com/title/tt0133093/?ref_=abc", "imdb.com/title/tt0133093"] {
+        assert (title_id(s) ?? "") == "tt0133093"
+    }
+    assert title_id("https://other.com/title/tt0133093") is .None
+    let refused = try { let _ = parse_movie(b"{\"Response\":\"False\",\"Error\":\"Invalid API key!\"}", "tt0133093")?; false } catch { emerald.core.Fail { .. } => true }
+    assert refused
+}

@@ -7,6 +7,7 @@ import SwiftUI
 struct WritingBar: View {
     let tools: EditorTools
     let photo: () -> Void
+    let live: () -> Void
     let link: () -> Void
     let zoom: () -> Void
     private var editor: EditorCoordinator? { tools.editor }
@@ -29,6 +30,7 @@ struct WritingBar: View {
                 action("bold", "Bold") { editor?.wrap("**") }.keyboardShortcut("b")
                 action("italic", "Italic") { editor?.wrap("*") }.keyboardShortcut("i")
                 action("link", "Link note", link)
+                action("rectangle.stack", "Live Blocks", live)
                 action("photo", "Insert photo", photo)
                 action("tablecells", "Insert table") { editor?.insertBelow(EditorCoordinator.grid) }
                 action("increase.indent", "Indent") { editor?.indent(true) }

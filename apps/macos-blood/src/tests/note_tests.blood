@@ -1,0 +1,453 @@
+/// Writing, folding, tabs and saving.
+namespace emerald
+
+test "search previews and reveals folded matches" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Mac } {
+        let source = "# Day one\r\n```\r\nline\r\n```\r\n## Day two\r\n| Stop | Time |\r\n| --- | --- |\r\n| Central market | Noon |\r\nWeekend in Riga"
+        put("A.md", "Home")?
+        put("Trips.md", source)?
+        let t = bench()
+        assert t.s.app.open("Trips.md", true)
+        t.s.app.editor.fold_all(true)
+        assert t.s.app.open("A.md", true)
+        for (q, expected, block) in [("riga weeknd", "Weekend in Riga", 4u64), ("market cetnral", "| Central market | Noon |", 3u64)] {
+            t.cmd('k')
+            t.text(q)
+            assert t.s.app.results.len() == 1
+            let shown = if t.s.app.idx.note("Trips.md") is .Some(n) { t.s.app.results[0].preview(n) } else { "" }
+            assert shown == expected
+            t.key(.Enter)
+            assert t.s.app.prefs.current == "Trips.md"
+            assert t.s.app.editor.caret.block == block
+            assert !t.folded(0) && !t.folded(2)
+            assert t.md() == source
+            t.s.app.editor.fold_all(true)
+        }
+        assert t.s.app.prefs.tabs == ["A.md", "Trips.md"]
+    }
+}
+
+test "nested folds skip hidden blocks and reveal links" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Mac } {
+        let source = "# Plans\n- Hike\n  - Lake ^lake\n- Cycle\n# Notes\nDetails"
+        put("A.md", source)?
+        let t = bench()
+        t.click(275.0, 210.0)
+        assert t.folded(1)
+        t.click(275.0, 171.0)
+        assert t.folded(0)
+        t.click(275.0, 171.0)
+        assert !t.folded(0) && t.folded(1)
+        t.click(370.0, 210.0)
+        t.key(.Down)
+        assert t.s.app.editor.caret.block == 3
+        t.key(.Up)
+        assert t.s.app.editor.caret.block == 1
+        t.s.app.editor.fold_all(true)
+        t.run()
+        assert t.s.app.editor.doc.folds().len() == 3
+        t.s.app.follow("A#^lake")
+        t.run()
+        assert !t.folded(0) && !t.folded(1) && t.folded(4)
+        assert t.md() == source
+        assert t.s.app.dirty.is_none()
+        t.s.app.editor.fold_all(false)
+        assert t.s.app.editor.doc.folds().is_empty()
+    }
+}
+
+test "folding moves with its content and survives source edits" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Mac } {
+        let source = "# A\nFirst\n# B\nSecond\n"
+        put("A.md", source)?
+        let t = bench()
+        t.s.app.editor.fold_all(true)
+        t.run()
+        t.click(380.0, 170.0)
+        t.key(.Down, CMD_SHIFT)
+        assert t.md() == "# B\nSecond\n\n# A\nFirst"
+        t.cmd('z')
+        assert t.md() == source
+        assert t.folded(0)
+        t.key(letter('f'), CMD_OPT)
+        assert !t.folded(0)
+        assert t.s.app.dialog.is_none()
+        t.cmd('/')
+        t.s.app.editor.source = .Some("Intro\n${source}")
+        t.cmd('/')
+        assert t.folded(3)
+        t.cmd('k')
+        t.text("Second")
+        t.key(.Enter)
+        assert !t.folded(3)
+    }
+}
+
+test "tab clicks, shortcuts and conflict protection" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Mac } {
+        put("A.md", "")?
+        put("B.md", "Bee")?
+        let t = bench()
+        t.text("Alpha")
+        t.click(560.0, 25.0)
+        assert t.s.app.dialog == .Some(.Search)
+        t.text("Bee")
+        t.key(.Enter)
+        assert saved("A.md") == "Alpha"
+        assert t.s.app.prefs.tabs == ["A.md", "B.md"]
+        t.click(414.0, 25.0)
+        assert t.s.app.prefs.current == "A.md"
+        t.cmd('z')
+        assert t.md() == ""
+        t.key(letter('z'), CMD_SHIFT)
+        assert t.md() == "Alpha"
+        t.key(.Tab, CTRL)
+        assert t.s.app.prefs.current == "B.md"
+        t.cmd('/')
+        t.key(.Tab, ui.Mods { ctrl: true, shift: true })
+        assert t.s.app.prefs.current == "A.md"
+        t.cmd('2')
+        assert t.s.app.editor.source == .Some("Bee")
+        assert t.s.app.open("A.md", true)
+        assert t.s.app.prefs.tabs == ["A.md", "B.md"]
+        t.run()
+        assert t.md() == "Alpha"
+        t.key(.End)
+        t.text("!")
+        assert t.md() == "Alpha!"
+        put("A.md", "external")?
+        t.cmd('w')
+        assert t.s.app.failed
+        assert t.s.app.prefs.current == "A.md"
+        t.cmd('2')
+        assert t.md() == "Alpha!"
+        assert saved("A.md") == "external"
+        assert t.submit(.Reload, "")
+        t.click(525.0, 25.0)
+        assert t.s.app.prefs.current == "B.md"
+        assert t.s.app.prefs.tabs == ["B.md"]
+        t.cmd('w')
+        assert t.s.app.prefs.current == ""
+        assert t.s.app.prefs.tabs.is_empty()
+        assert is_file("A.md")
+        t.cmd('g')
+        assert t.s.app.graph
+        t.send(.Pinch(2.0), 640.0, 400.0)
+        assert t.s.app.graph_view.scale == 2.0
+        t.cmd('w')
+        assert !t.s.app.graph
+        assert t.s.app.open("A.md", true)
+        assert t.md() == "external"
+    }
+}
+
+test "tabs that do not fit stay in place and close independently" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Mac } {
+        for i in 1..9u64 { put("Note ${i}.md", "Body")? }
+        let t = bench()
+        for i in 2..9u64 { assert t.s.app.open("Note ${i}.md", true) }
+        t.run()
+        t.click(400.0, 25.0)
+        assert t.s.app.prefs.current == "Note 4.md"
+        t.click(535.0, 25.0)
+        assert t.s.app.prefs.current == "Note 5.md"
+        t.click(463.0, 25.0)
+        assert t.s.app.prefs.current == "Note 5.md"
+        assert !t.s.app.prefs.tabs.contains("Note 4.md")
+        assert t.s.app.parked.len() == 6
+        t.click(1058.0, 25.0)
+        assert t.popup()
+        t.key(.Escape)
+        t.cmd('1')
+        assert t.s.app.prefs.current == "Note 1.md"
+        t.key(.Tab, ui.Mods { ctrl: true, shift: true })
+        assert t.s.app.prefs.current == "Note 8.md"
+    }
+}
+
+test "tabs survive a rename, the trash and changes by other apps" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Mac } {
+        let source = "# Title\nFirst\n## Sub\nChild\n# Next"
+        put("A.md", source)?
+        put("B.md", "Bee")?
+        let t = bench()
+        t.s.app.editor.toggle_fold(2)
+        t.s.app.editor.zoom_in(0)
+        assert t.s.app.open("B.md", true)
+        assert t.s.app.open("A.md", true)
+        assert t.s.app.editor.visible() == (0, 4)
+        assert t.folded(2)
+        assert t.submit(.Rename, "", .Some("Work/New"))
+        assert t.s.app.prefs.tabs == ["Work/New.md", "B.md"]
+        t.s.app.persist()
+        let json = std.json.encode(t.s.app.prefs)
+        assert !json.contains("Sub")
+        let t = bench()
+        t.s.app.prefs = std.json.decode<Prefs>(json)?
+        t.s.app.idx = emerald.core.Index {}
+        t.s.app.refresh()
+        t.run()
+        assert t.s.app.prefs.current == "Work/New.md"
+        assert t.folded(2)
+        assert t.s.app.open("B.md", true)
+        put("Work/New.md", "Intro\n${source}")?
+        assert t.s.app.open("Work/New.md", true)
+        assert t.s.app.editor.doc.blocks[0].label() == "Intro"
+        assert t.folded(3)
+        assert t.submit(.Delete, "")
+        assert t.s.app.prefs.current == "B.md"
+        assert t.s.app.prefs.tabs == ["B.md"]
+        assert t.s.app.prefs.folded.is_empty()
+    }
+}
+
+test "edit, save and open again" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Mac } {
+        put("Ideas.md", "Creative prompt")?
+        let t = bench()
+        t.cmd('n')
+        assert t.s.app.dialog == .Some(.New)
+        t.text("Work/Quick note")
+        assert t.s.app.query == "Work/Quick note"
+        t.key(.Enter)
+        assert t.s.app.prefs.current == "Work/Quick note.md"
+        t.text("## ")
+        t.text("Первая идея")
+        t.key(.Enter)
+        t.text("/to")
+        t.key(.Enter)
+        t.text("Read [[Ide")
+        t.key(.Enter)
+        let expected = "## Первая идея\n- [ ] Read [[Ideas]]"
+        assert t.md() == expected
+        t.key(.Up, CMD_SHIFT)
+        assert t.md().starts_with("- [ ]")
+        t.cmd('z')
+        assert t.md() == expected
+        t.cmd('s')
+        assert saved("Work/Quick note.md") == expected
+        t.cmd('k')
+        t.text("Creative prompt")
+        assert t.s.app.results.len() == 1
+        assert t.s.app.results[0].path == "Ideas.md"
+        t.key(.Enter)
+        assert t.s.app.prefs.current == "Ideas.md"
+        assert t.s.app.backlinks.len() == 1
+        let t = bench("Work/Quick note.md")
+        assert t.md() == expected
+    }
+}
+
+test "the pointer, and a note that another app changed" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Mac } {
+        put("A.md", "- [ ] Task\nSee [[Ideas]]")?
+        put("Ideas.md", "Ideas here")?
+        let t = bench("A.md")
+        t.click(297.0, 152.0)
+        assert t.md() == "- [x] Task\nSee [[Ideas]]"
+        t.click(345.0, 184.0)
+        assert t.s.app.prefs.current == "Ideas.md"
+        assert saved("A.md") == "- [x] Task\nSee [[Ideas]]"
+        t.click(440.0, 152.0)
+        t.text("!")
+        assert t.md() == "Ideas here!"
+        put("Ideas.md", "external edit")?
+        t.cmd('s')
+        assert t.s.app.failed
+        assert t.submit(.Copy, "")
+        assert saved("Ideas.md") == "external edit"
+        assert saved("Ideas copy.md") == "Ideas here!"
+    }
+}
+
+test "drag a block and follow its anchor" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Mac } {
+        put("A.md", "First\nSecond\nThird")?
+        let t = bench("A.md")
+        t.drag((275.0, 152.0), (360.0, 220.0))
+        assert t.md() == "Second\nThird\nFirst"
+        let mark = t.s.app.editor.doc.reference_block(2, 7)
+        assert t.s.app.editor.doc.reference_block(2, 8) == mark
+        t.s.app.editor.doc.move_range(2, 3, 1)
+        assert t.s.app.save()
+        let t = bench("A.md")
+        t.s.app.follow("A#^${mark}")
+        assert t.s.app.editor.jump == .Some(1)
+        assert t.s.app.editor.doc.blocks[1].label() == "First"
+    }
+}
+
+test "source, paste and the trash" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Mac } {
+        put("A.md", "")?
+        let t = bench("A.md")
+        let pasted = "# Hello\n- One\n- Two\n\n> Quote"
+        t.paste(pasted)
+        assert t.md() == pasted
+        assert t.s.app.editor.doc.blocks.len() == 5
+        t.cmd('/')
+        assert t.s.app.editor.source == .Some(pasted.clone())
+        t.click(555.0, 90.0)
+        t.cmd('a')
+        t.text("## Replaced")
+        t.cmd('/')
+        assert t.md() == "## Replaced"
+        assert t.submit(.Rename, "", .Some("Folder/B"))
+        assert !is_file("A.md")
+        assert saved("Folder/B.md") == "## Replaced"
+        assert t.submit(.Delete, "")
+        assert t.s.app.prefs.current == ""
+        assert std.sys.Fs.list("/v/.trash")?.len() == 1
+    }
+}
+
+test "autosave while typing, and the daily note" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Mac } {
+        std.sys.Fs.make_dir_all("/v")?
+        let t = bench()
+        t.cmd('t')
+        let path = t.s.app.prefs.current.clone()
+        assert path.starts_with("Journal/")
+        for c in ["-", " ", "[", " ", "]", " ", "R", "e", "v", "i", "e", "w"] { t.text(c) }
+        assert t.kind(0) is .Task(false)
+        assert saved(path) == ""
+        t.now += 1.0
+        t.run()
+        assert saved(path) == "- [ ] Review"
+        t.cmd('t')
+        assert t.s.app.idx.notes.len() == 1
+        assert t.md() == "- [ ] Review"
+    }
+}
+
+test "keys that arrive together keep their order" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Mac } {
+        put("Typing.md", "")?
+        let t = bench()
+        t.s.inbox.push(Input { event: .Text("before") })
+        t.s.inbox.push(Input { event: .Key { key: .Enter, mods: NONE } })
+        t.s.inbox.push(Input { event: .Text("after") })
+        t.run()
+        assert t.md() == "before\nafter"
+    }
+}
+
+test "outline ranges and navigation" {
+    let source = "intro\n# A\ntext\n## B\n### C\n- task\n  child\n\n    nested\n- peer\n## D\n```\n# code\n```\n# E"
+    let e = Editor.new(source)
+    e.zoom_in(1)
+    assert e.visible() == (1, 12)
+    e.zoom_in(3)
+    assert e.visible() == (3, 10)
+    e.zoom_in(5)
+    assert e.visible() == (5, 9)
+    e.zoom_in(8)
+    assert e.visible() == (8, 9)
+    e.zoom_out()
+    assert e.visible() == (5, 9)
+    e.toggle_source()
+    assert e.visible() == (0, 13)
+    assert e.markdown() == source
+    assert !e.changed
+}
+
+test "zoom in, edit and return" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Mac } {
+        let source = "before\n# Heading\nleaf\n# Next"
+        put("Outline.md", source)?
+        let t = bench()
+        t.s.app.editor.caret = caret(1, 7)
+        t.key(.Right, CMD_OPT)
+        assert t.s.app.editor.visible() == (1, 3)
+        t.key(.Right)
+        t.key(.Right, CMD_OPT)
+        assert t.s.app.editor.visible() == (2, 3)
+        t.key(.Backspace)
+        t.key(.Up, CMD_SHIFT)
+        assert t.md() == source
+        t.key(.End)
+        t.key(.Delete)
+        assert t.md() == source
+        t.key(.Enter)
+        t.text("child")
+        assert t.md() == "before\n# Heading\nleaf\n  child\n# Next"
+        assert t.s.app.editor.visible() == (2, 4)
+        t.key(.Left, CMD_OPT)
+        assert t.s.app.editor.visible() == (1, 4)
+        t.key(.Left, CMD_OPT)
+        assert t.s.app.editor.visible() == (0, 5)
+    }
+}
+
+test "generated Markdown is one edit" {
+    let e = Editor.new("# Plan\nNext")
+    e.insert_generated(0, "- [ ] One\n- Two")
+    assert e.markdown() == "# Plan\n- [ ] One\n- Two\nNext"
+    e.undo(false)
+    assert e.markdown() == "# Plan\nNext"
+    let e = Editor.new("Root\nNext")
+    e.zoom_in(0)
+    e.insert_generated(0, "First\nSecond")
+    assert e.markdown() == "Root\n  First\n  Second\nNext"
+    assert e.visible() == (0, 3)
+    let e = Editor.new("  - ")
+    e.insert_generated(0, "Idea")
+    assert e.markdown() == "  - Idea"
+}
+
+test "markup stays out of the text while editing" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Mac } {
+        put("A.md", "**Hi** [[Ideas|Lake]] ^ref\n---\n![Lake](missing.png)\nNext")?
+        let t = bench("A.md")
+        t.click(550.0, 152.0)
+        assert t.s.app.editor.caret.at == 7
+        t.text("!")
+        assert t.s.app.editor.doc.blocks[0].text == "**Hi** [[Ideas|Lake]]! ^ref"
+        t.key(.Right)
+        assert t.s.app.editor.caret.block == 3
+        t.key(.Left)
+        assert t.s.app.editor.caret.block == 0
+        t.cmd('b')
+        t.text("a")
+        t.text("b")
+        assert t.s.app.editor.doc.blocks[0].text == "**Hi** [[Ideas|Lake]]!**ab** ^ref"
+    }
+}
+
+test "properties are typed above the note" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Mac } {
+        put("A.md", "Keep this body")?
+        let t = bench()
+        let expected = "---\nStatus: \"Ready\"\n---\nKeep this body"
+        t.click(920.0, 103.0)
+        t.text("Status")
+        t.key(.Tab)
+        t.text("Ready")
+        t.key(.Enter)
+        assert t.md() == expected
+        t.click(920.0, 103.0)
+        t.text("Discard")
+        t.key(.Escape)
+        assert t.md() == expected
+    }
+}
+
+test "rows end where the Rust app ends them" {
+    provide { Mac } {
+        // The text, the part whose width the row has, and the first row.
+        let cases = [
+            ("one two three", "one two", "one "),       // the space after "two" does not fit
+            ("one two three", "one two ", "one two "),
+            ("a well-known", "a well-kn", "a "),        // a space is better than a dash
+            ("well-known", "well-kn", "well-"),
+            ("path/to.file", "path/to.f", "path/to."),
+            ("日本。語", "日本", "日"),                  // no row starts with a full stop
+        ]
+        for (text, fits, first) in cases {
+            let face = font(18.0)
+            let width = offsets(fits, face)[fits.len()] + 0.5
+            let g = Galley.new(Job.plain(text, Format { face, color: Palette.new(false).body }, 26.0), width)
+            assert text[..g.rows[0].end] == first
+        }
+    }
+}

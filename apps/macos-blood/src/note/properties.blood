@@ -1,0 +1,90 @@
+/// The list of properties under the title.
+namespace emerald
+
+/// A property that is being added.
+struct Draft { name: str = "", value: str = "", started: bool = false }
+
+fn name_issue(key: str, taken: bool) -> str {
+    if key.is_empty() { return "" }
+    if taken { return "This property already exists." }
+    if emerald.core.valid_key(key) { "" } else { "Choose a name using letters, numbers, spaces, hyphens or underscores." }
+}
+
+/// The Add button beside a name. It only reacts when the name is right.
+fn Gui.add_button(mut g: Gui, id: u64, r: ui.Rect, enabled: bool) -> bool needs { Mac } {
+    let (cx, cy) = mid(r)
+    g.fill(r, if enabled { g.c.mint } else { g.c.line }, 6.0)
+    g.text_mid(cx, cy, "Add", bold(14.0), if enabled { g.c.side } else { g.c.body })
+    if !enabled { return false }
+    let res = g.click(id, r)
+    g.name(res, "Add property")
+    res.clicked
+}
+
+fn small_field(r: ui.Rect) -> ui.Rect { inset(r, 10.0, 0.0) }
+
+/// Draws the properties. Returns the bottom, and whether one changed.
+fn show_properties(mut props: emerald.core.Properties, mut g: Gui, x: f32, top: f32, w: f32, crlf: bool, mut draft: Option<Draft>) -> (f32, bool) needs { Mac } {
+    let y = top
+    if props.locked {
+        let _ = g.text(x, y + 11.0, "Complex properties · edit in source view", font(16.0), g.c.muted)
+        return (y + 22.0, false)
+    }
+    if props.fields.is_empty() && draft.is_none() { return (y, false) }
+    let edit: Option<(str, Option<str>)> = .None
+    let label_w = std.num.min(w * 0.32, 178.0)
+    // The cover shows above the title instead.
+    let cover = props.cover().is_some()
+    for f in props.fields {
+        if cover && f.key == "cover" { continue }
+        let r = ui.Rect.new(x, y, w, 34.0)
+        y += 34.0
+        let hover = g.over(r)
+        if hover { g.fill(r, g.c.surface, 6.0) }
+        g.text_to(x + 10.0, r.y + 17.0, x + label_w - 6.0, f.key, font(14.0), g.c.muted)
+        let value = f.value.clone()
+        let area = ui.Rect.new(x + label_w, r.y, std.num.max(w - label_w - 34.0, 1.0), 34.0)
+        if g.field(id("property ${f.key}"), small_field(area), mut value, Field { face: font(15.0), hint: "Empty" }).changed { edit = .Some((f.key.clone(), .Some(value))) }
+        if hover && g.tool(id("remove ${f.key}"), r.right() - 16.0, r.y + 17.0, "close", "Remove property", g.c.muted).clicked { edit = .Some((f.key.clone(), .None)) }
+    }
+    let open = std.mem.replace(mut draft, .None)
+    if move open is .Some(d) {
+        if !props.fields.is_empty() { y += 4.0 }
+        let r = ui.Rect.new(x, y, w, 42.0)
+        y += 42.0
+        let split = x + std.num.min(label_w, std.num.max(w - 100.0, 0.0) * 0.48)
+        let name_id = id("new property")
+        if !d.started {
+            g.select(name_id, 0, 0)
+            d.started = true
+        }
+        let name = g.field(name_id, small_field(ui.Rect.new(x, r.y, split - x, 42.0)), mut d.name, Field { face: font(15.0), hint: "Property" })
+        let value = g.field(id("new value"), small_field(ui.Rect.new(split + 1.0, r.y, std.num.max(r.right() - 98.0 - split, 1.0), 42.0)), mut d.value, Field { face: font(15.0), hint: "Value" })
+        if g.key(.Tab, NONE) && name.focused {
+            let end = d.value.len()
+            g.select(id("new value"), 0, end)
+        }
+        g.outline(r, if name.focused || value.focused { g.c.shade(0x407466, 0x5fb394) } else { g.c.line }, 9.0, 1.0)
+        g.line((split, r.y + 10.0), (split, r.bottom() - 10.0), g.c.line)
+        let key = d.name.trim()
+        let issue = name_issue(key, props.get(key).is_some())
+        let enabled = !key.is_empty() && issue.is_empty()
+        let add = g.add_button(id("add property"), ui.Rect.new(r.right() - 95.0, r.y + 6.0, 59.0, 30.0), enabled)
+        let cancel = g.tool(id("cancel property"), r.right() - 18.0, r.y + 21.0, "close", "Cancel  Esc", g.c.muted).clicked
+        if !issue.is_empty() { y = g.paragraph(x, y + 5.0, w, issue, font(13.0), g.c.gold) }
+        if cancel || g.key(.Escape, NONE) {
+            g.blur()
+        } else if enabled && (add || ((name.focused || value.focused) && g.key(.Enter, NONE))) {
+            edit = .Some((key, .Some(d.value.clone())))
+            g.blur()
+        } else {
+            draft = .Some(d)
+        }
+    }
+    y += 14.0
+    if edit is .Some(change) {
+        props.set(change.0, change.1.clone(), crlf)
+        return (y, true)
+    }
+    (y, false)
+}

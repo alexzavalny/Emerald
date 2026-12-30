@@ -1,0 +1,215 @@
+/// The country and the flag row of each FIDE code. The flags are 32 pixels high in `flags32.png`.
+namespace emerald
+
+const FEDERATIONS: str = """
+AFG	Afghanistan	24
+AHO	Netherlands Antilles	0
+ALB	Albania	27
+ALG	Algeria	77
+AND	Andorra	22
+ANG	Angola	29
+ANT	Antigua and Barbuda	25
+ARG	Argentina	31
+ARM	Armenia	28
+ARU	Aruba	35
+AUS	Australia	34
+AUT	Austria	33
+AZE	Azerbaijan	37
+BAH	Bahamas	51
+BAN	Bangladesh	40
+BAR	Barbados	39
+BDI	Burundi	45
+BEL	Belgium	41
+BER	Bermuda	47
+BHU	Bhutan	52
+BIH	Bosnia & Herzegovina	38
+BIZ	Belize	55
+BLR	Belarus	54
+BOL	Bolivia	49
+BOT	Botswana	53
+BRA	Brazil	50
+BRN	Bahrain	44
+BRU	Brunei Darussalam	48
+BUL	Bulgaria	43
+BUR	Burkina Faso	42
+CAF	Central African Republic	58
+CAM	Cambodia	127
+CAN	Canada	56
+CAY	Cayman Islands	134
+CGO	Congo	59
+CHA	Chad	214
+CHI	Chile	63
+CHN	China	65
+CIV	Cote d’Ivoire	61
+CMR	Cameroon	64
+COD	Democratic Republic of the Congo	57
+COL	Colombia	66
+COM	Comoros Islands	129
+CPV	Cape Verde	69
+CRC	Costa Rica	67
+CRO	Croatia	109
+CUB	Cuba	68
+CUR	Curacao	245
+CYP	Cyprus	70
+CZE	Czech Republic	71
+DEN	Denmark	74
+DJI	Djibouti	73
+DMA	Dominica	75
+DOM	Dominican Republic	76
+ECU	Ecuador	78
+EGY	Egypt	80
+ENG	England	7
+ERI	Eritrea	82
+ESA	El Salvador	210
+ESP	Spain	83
+EST	Estonia	79
+ETH	Ethiopia	84
+FAI	Faroe Islands	88
+FID	FIDE	0
+FIJ	Fiji	86
+FIN	Finland	85
+FRA	France	89
+GAB	Gabon	90
+GAM	Gambia	98
+GCI	Guernsey	94
+GEO	Georgia	93
+GEQ	Equatorial Guinea	101
+GER	Germany	72
+GHA	Ghana	95
+GRE	Greece	102
+GRL	Greenland	97
+GRN	Grenada	92
+GUA	Guatemala	103
+GUI	Guinea	99
+GUM	Guam	104
+GUY	Guyana	106
+HAI	Haiti	110
+HKG	Hong Kong, China	107
+HON	Honduras	108
+HUN	Hungary	111
+INA	Indonesia	112
+IND	India	116
+IOM	Isle of Man	115
+IRI	Iran	118
+IRL	Ireland	113
+IRQ	Iraq	117
+ISL	Iceland	119
+ISR	Israel	114
+ISV	US Virgin Islands	236
+ITA	Italy	120
+IVB	British Virgin Islands	235
+JAM	Jamaica	122
+JCI	Jersey	121
+JOR	Jordan	123
+JPN	Japan	124
+KAZ	Kazakhstan	135
+KEN	Kenya	125
+KGZ	Kyrgyzstan	126
+KIR	Kiribati	128
+KOR	South Korea	132
+KOS	Kosovo *	10
+KSA	Saudi Arabia	196
+KUW	Kuwait	133
+LAO	Laos	136
+LAT	Latvia	145
+LBA	Libya	146
+LBN	Lebanon	137
+LBR	Liberia	141
+LCA	Saint Lucia	138
+LES	Lesotho	142
+LIE	Liechtenstein	139
+LTU	Lithuania	143
+LUX	Luxembourg	144
+MAC	Macau	156
+MAD	Madagascar	150
+MAR	Morocco	147
+MAS	Malaysia	165
+MAW	Malawi	163
+MDA	Moldova	148
+MDV	Maldives	162
+MEX	Mexico	164
+MGL	Mongolia	155
+MHL	Marshall Islands	151
+MKD	North Macedonia	152
+MLI	Mali	153
+MLT	Malta	160
+MNC	Monaco	112
+MNE	Montenegro	149
+MOZ	Mozambique	166
+MRI	Mauritius	161
+MTN	Mauritania	158
+MYA	Myanmar	154
+NAM	Namibia	167
+NCA	Nicaragua	171
+NCL	New Caledonia	168
+NED	Netherlands	172
+NEP	Nepal	174
+NGR	Nigeria	170
+NIG	Niger	169
+NOR	Norway	173
+NRU	Nauru	175
+NZL	New Zealand	176
+OMA	Oman	177
+PAK	Pakistan	183
+PAN	Panama	178
+PAR	Paraguay	189
+PER	Peru	179
+PHI	Philippines	182
+PLE	Palestine	186
+PLW	Palau	188
+PNG	Papua New Guinea	181
+POL	Poland	184
+POR	Portugal	187
+PUR	Puerto Rico	185
+QAT	Qatar	190
+ROU	Romania	192
+RSA	South Africa	241
+RUS	Russia	194
+RWA	Rwanda	195
+SCO	Scotland	17
+SEN	Senegal	206
+SEY	Seychelles	198
+SGP	Singapore	201
+SKN	Saint Kitts and Nevis	130
+SLE	Sierra Leone	204
+SLO	Slovenia	202
+SMR	San Marino	205
+SOL	Solomon Islands	197
+SOM	Somalia	207
+SRB	Serbia	193
+SRI	Sri Lanka	140
+SSD	South Sudan	246
+STP	Sao Tome and Principe	209
+SUD	Sudan	199
+SUI	Switzerland	60
+SUR	Suriname	208
+SVK	Slovakia	203
+SWE	Sweden	200
+SWZ	Eswatini	212
+SYR	Syria	211
+TAN	Tanzania	226
+TGA	Tonga	221
+THA	Thailand	216
+TJK	Tajikistan	217
+TKM	Turkmenistan	219
+TLS	Timor-Leste	218
+TOG	Togo	215
+TPE	Chinese Taipei	225
+TTO	Trinidad and Tobago	223
+TUN	Tunisia	220
+TUR	Turkiye	222
+UAE	United Arab Emirates	23
+UGA	Uganda	228
+UKR	Ukraine	227
+URU	Uruguay	230
+USA	United States of America	229
+UZB	Uzbekistan	231
+VAN	Vanuatu	238
+VEN	Venezuela	234
+VIE	Vietnam	237
+VIN	Saint Vincent and the Grenadines	233
+WLS	Wales	21
+YEM	Yemen	240
+ZAM	Zambia	242
+ZIM	Zimbabwe	243
+"""

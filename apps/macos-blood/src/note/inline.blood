@@ -1,0 +1,194 @@
+/// The visible text of a block, and how it maps to its Markdown. Positions are byte offsets.
+namespace emerald
+
+@derive(Eq)
+struct Part { end: u64, style: Option<emerald.core.Style> }
+
+pub struct Inline {
+    pub text: str = "",
+    parts: Vec<Part> = [],
+    links: Vec<(u64, u64, str)> = [],
+    /// Pairs of hidden syntax: where it stands in `text`, and its length. Opening, then closing.
+    hidden: Vec<(u64, u64)> = [],
+}
+
+fn Inline.add(mut l: Inline, s: str, move style: Option<emerald.core.Style>) {
+    if s.is_empty() { return }
+    l.text.push(s)
+    l.parts.push(Part { end: l.text.len(), style })
+}
+
+pub fn Inline.new(raw: str) -> Inline {
+    let out = Inline {}
+    let start: u64 = 0
+    for span in move emerald.core.spans(raw) {
+        out.add(raw[start..span.outer.0].clone(), .None)
+        out.hidden.push((out.text.len(), span.inner.0 - span.outer.0))
+        let label = raw[span.inner.0..span.inner.1].clone()
+        match span.style {
+            .Link(target) | .Tag(target) => out.links.push((out.text.len(), out.text.len() + label.len(), target.clone()))
+            .Bold | .Italic | .Strike | .Code => {}
+        }
+        out.add(label, .Some(span.style))
+        out.hidden.push((out.text.len(), span.outer.1 - span.inner.1))
+        start = span.outer.1
+    }
+    out.add(raw[start..].clone(), .None)
+    out
+}
+
+/// The lines of a code block between its fences.
+pub fn Inline.code(raw: str) -> Inline {
+    let code: view str = if emerald.core.cut(raw, "\n") is .Some(p) { p.1 } else { raw[raw.len()..] }
+    let body: view str = if code == "```" { code[..0] } else { emerald.core.before(code, "\n```") ?? code }
+    let out = Inline {}
+    out.add(body.to_owned(), .None)
+    out
+}
+
+pub fn Inline.of(b: emerald.core.Block) -> Inline { if b.kind() is .Code { Inline.code(b.text) } else { Inline.new(b.label().to_owned()) } }
+
+/// The Markdown offset behind a visible one, and the link there.
+pub fn Inline.hit(l: Inline, pos: u64) -> (u64, Option<str>) {
+    let offset = pos
+    for h in l.hidden { if h.0 <= pos { offset += h.1 } }
+    for k in l.links { if pos >= k.0 && pos < k.1 { return (offset, .Some(k.2.clone())) } }
+    (offset, .None)
+}
+
+pub fn Inline.contains_link(l: Inline, from: u64, to: u64) -> bool { l.links.find_index { k => k.0 < to && from < k.1 }.is_some() }
+
+/// The Markdown of a visible range. A range that cuts through a styled run keeps both delimiters.
+pub fn Inline.slice(l: Inline, raw: str, from: u64, to: u64) -> str {
+    let out = ""
+    let visible: u64 = 0
+    let source: u64 = 0
+    let i: u64 = 0
+    while i + 1 < l.hidden.len() {
+        let (start, open) = l.hidden[i]
+        let (end, close) = l.hidden[i + 1]
+        let left = std.num.max(from, visible)
+        let right = std.num.min(to, start)
+        if left < right { out.push(raw[source + left - visible..source + right - visible]) }
+        source += start - visible
+        left = std.num.max(from, start)
+        right = std.num.min(to, end)
+        if left < right {
+            let body = source + open
+            let finish = body + end - start
+            out.push(raw[source..body])
+            out.push(raw[body + left - start..body + right - start])
+            out.push(raw[finish..finish + close])
+        }
+        source += open + end - start + close
+        visible = end
+        i += 2
+    }
+    let left = std.num.max(from, visible)
+    if left < to { out.push(raw[source + left - visible..source + to - visible]) }
+    out
+}
+
+/// The Markdown after the visible text became `new`, with the caret at `cursor`.
+pub fn Inline.edited(l: Inline, raw: str, new: str, cursor: u64) -> str {
+    let old = l.text
+    if old == new { return raw.clone() }
+    let start: u64 = 0
+    while start < cursor && start < old.len() && start < new.len() && old.byte(start) == new.byte(start) { start += 1 }
+    start = std.num.min(old.floor_char_boundary(start), new.floor_char_boundary(start))
+    let most = std.num.min(old.len() - start, if new.len() > cursor { new.len() - cursor } else { 0 })
+    let suffix: u64 = 0
+    while suffix < most && old.byte(old.len() - 1 - suffix) == new.byte(new.len() - 1 - suffix) { suffix += 1 }
+    while !old.is_char_boundary(old.len() - suffix) { suffix -= 1 }
+    let end = old.len() - suffix
+    let insert = new[start..new.len() - suffix].clone()
+    let i: u64 = 0
+    while i + 1 < l.hidden.len() {
+        let a = l.hidden[i].0
+        let b = l.hidden[i + 1].0
+        let inside = start != end || (a < start && end < b)
+        if a <= start && end <= b && inside && !(start == a && end == b && insert.is_empty()) {
+            let base = l.hit(a).0
+            return "${raw[..base + start - a]}${insert}${raw[base + end - a..]}"
+        }
+        i += 2
+    }
+    "${l.slice(raw, 0, start)}${insert}${l.slice(raw, end, old.len())}"
+}
+
+/// Font, color and line height of a block.
+pub fn typography(k: emerald.core.Kind, c: Palette) -> (Face, ui.Color, f32) {
+    match k {
+        .Heading(n) => {
+            let s: f32 = if n == 1 { 29.0 } else if n == 2 { 23.0 } else { 20.0 }
+            (bold(s), c.text, s + 6.0)
+        }
+        .Code => (mono(15.5), c.body, 23.0)
+        .Task(done) => (font(18.0), if done { c.muted } else { c.body }, 26.0)
+        _ => (font(18.0), c.body, 26.0)
+    }
+}
+
+/// Styles the text for drawing.
+pub fn Inline.job(l: Inline, base: Format, line: f32, c: Palette) -> Job {
+    let job = Job.new(line)
+    let from: u64 = 0
+    for part in l.parts {
+        let f = base
+        match part.style {
+            .None => {}
+            .Some(.Bold) => {
+                f.face = if base.face.is_italic() { bold(base.face.size).italic() } else { bold(base.face.size) }
+                f.color = c.text
+            }
+            .Some(.Italic) => f.face = base.face.italic()
+            .Some(.Strike) => f.strike = .Some(c.muted)
+            .Some(.Code) => {
+                f.face = if base.face.is_italic() { mono(15.5).italic() } else { mono(15.5) }
+                f.back = .Some(c.shade(0x2a3039, 0xeceff3))
+                f.color = c.shade(0xe1dfed, 0x3f3a5c)
+            }
+            .Some(.Link(_)) => {
+                f.color = c.mint
+                f.under = .Some(c.shade(0x397963, 0x8cc7b1))
+            }
+            .Some(.Tag(_)) => f.color = c.lilac
+        }
+        job.add(l.text[from..part.end].clone(), f)
+        from = part.end
+    }
+    if l.parts.is_empty() { job.add("", base) }
+    job
+}
+
+/// The styled text of a block that shows as `kind`.
+pub fn Inline.block_job(l: Inline, kind: emerald.core.Kind, c: Palette) -> Job {
+    let (face, color, line) = typography(kind, c)
+    let base = Format { face: if kind is .Quote { face.italic() } else { face }, color, strike: if kind == .Task(true) { .Some(c.dim) } else { .None } }
+    l.job(base, line, c)
+}
+
+/// The styled text of a table cell.
+pub fn Inline.cell_job(l: Inline, header: bool, c: Palette) -> Job {
+    l.job(Format { face: if header { bold(16.0) } else { font(16.0) }, color: if header { c.text } else { c.body } }, 22.0, c)
+}
+
+fn nth(s: str, chars: u64) -> u64 { emerald.core.byte_at(s, chars) }
+
+test "an edit of visible text keeps hidden syntax" {
+    let raw = "**Привет** [мир](url) [[Note|雪]]"
+    let l = Inline.new(raw)
+    assert l.edited(raw, "Привет мир 雪!", nth("Привет мир 雪!", 12)) == "${raw}!"
+    assert l.edited(raw, "Привет миры 雪", nth("Привет миры 雪", 11)) == "**Привет** [мир](url)ы [[Note|雪]]"
+    assert l.edited(raw, "Привет мэр 雪", nth("Привет мэр 雪", 9)) == "**Привет** [мэр](url) [[Note|雪]]"
+    assert l.slice(raw, nth(l.text, 2), nth(l.text, 9)) == "**ивет** [ми](url)"
+    assert l.edited(raw, "", 0) == ""
+}
+
+test "a click maps to the source" {
+    let raw = "**Hi** [[Зима|雪]] #tag"
+    let l = Inline.new(raw)
+    assert l.text == "Hi 雪 #tag"
+    assert(l.hit(3) == (nth(raw, 14), .Some("Зима|雪")))
+    assert(l.hit(nth(l.text, 5)) == (nth(raw, 18), .Some("#tag")))
+}

@@ -45,6 +45,7 @@ extension NSMutableAttributedString {
 /// Draws what hidden Markdown stands for: bullets, checkboxes, quote bars and pictures.
 final class BlockLayoutManager: NSLayoutManager {
     var blocks: [PlacedBlock] = []
+    var showLive: ((LiveReference) -> Void)?
 
     /// Space to the left of the text.
     static func gutter(_ block: StyledBlock) -> CGFloat {
@@ -76,6 +77,7 @@ final class BlockLayoutManager: NSLayoutManager {
     override func drawBackground(forGlyphRange glyphs: NSRange, at origin: CGPoint) {
         let shown = characterRange(forGlyphRange: glyphs, actualGlyphRange: nil)
         for placed in blocks where NSIntersectionRange(placed.range, shown).length > 0 {
+            if case .live(let ref) = placed.block.kind { showLive?(ref) }
             draw(placed, at: origin)
         }
         super.drawBackground(forGlyphRange: glyphs, at: origin)

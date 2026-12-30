@@ -1,0 +1,357 @@
+/// Typing in a block: keys, suggestions and Markdown shortcuts.
+namespace emerald
+
+struct Suggestion { label: str, value: str, icon: str }
+
+fn providers() -> Vec<(str, emerald.core.Provider, str)> { [("IMDb", .Imdb, "image"), ("FIDE", .Fide, "♞"), ("Chess results", .ChessResults, "♜")] }
+
+/// The offset in the Markdown text of block `b` behind the caret.
+fn source_at(b: emerald.core.Block, at: u64) -> u64 { Inline.of(b).hit(at).0 }
+
+/// What the text before the caret could become, and where the part to replace starts.
+fn Editor.suggestions(e: Editor, idx: emerald.core.Index, i: u64) -> Option<(u64, Vec<Suggestion>)> {
+    let b = e.doc.blocks[i].clone()
+    if e.dismissed || b.kind() == .Code { return .None }
+    let before = b.text[..std.num.min(source_at(b, e.caret.at), b.text.len())].clone()
+    let out: Vec<Suggestion> = []
+    if before.starts_with("/") && before == b.text {
+        let q = before[1..].clone().lower()
+        for p in providers() {
+            let named = q.len() >= 2 && p.1.scheme().starts_with(q) && q != "im"
+            if e.live_menu || named { out.push(Suggestion { label: p.0.clone(), value: p.1.scheme().clone(), icon: p.2.clone() }) }
+        }
+        if !out.is_empty() { return .Some((0, out)) }
+        let types = block_types()
+        types.push(("Live Blocks   ›", "live", "link"))
+        types.push(("AI Generate…", "ai", "spark"))
+        for t in types { if t.0.lower().contains(q) { out.push(Suggestion { label: t.0.clone(), value: t.1.clone(), icon: t.2.clone() }) } }
+        return .Some((0, out))
+    }
+    let parts = emerald.core.cut_last(before, "[[") ?? return .None
+    if parts.1.contains("]") || parts.1.contains("|") { return .None }
+    let q = std.text.lower(parts.1)
+    for note in idx.notes {
+        if out.len() == 8 { break }
+        if !note.path.lower().contains(q) { continue }
+        let name = idx.link_name(note.path).to_owned()
+        out.push(Suggestion { label: name.clone(), value: name, icon: "" })
+    }
+    .Some((parts.0.len() + 2, out))
+}
+
+/// Shows the suggestions under the caret. Returns whether one was taken.
+fn Editor.suggest(mut e: Editor, mut g: Gui, idx: emerald.core.Index, i: u64, x: f32, y: f32) -> bool needs { Mac } {
+    let found = e.suggestions(idx, i) ?? return false
+    let start = found.0
+    let items = found.1.clone()
+    if items.is_empty() { return false }
+    let n = items.len()
+    e.choice = std.num.min(e.choice, n - 1)
+    if g.key(.Down, NONE) { e.choice = (e.choice + 1) % n }
+    if g.key(.Up, NONE) { e.choice = (e.choice + n - 1) % n }
+    if g.key(.Escape, NONE) {
+        if e.live_menu {
+            e.live_menu = false
+            e.choice = 0
+        } else {
+            e.dismissed = true
+        }
+        return false
+    }
+    let accept = g.key(.Enter, NONE) || g.key(.Tab, NONE)
+    let h = std.num.min(32.0 * n.to_f32() + 12.0, g.size.h - 12.0)
+    let top = if y + h > g.size.h { std.num.max(y - h - 31.0, 5.0) } else { y }
+    let area = ui.Rect.new(std.num.min(x, g.size.w - 246.0), top, 240.0, h)
+    let choice = e.choice
+    g.popup(area) { mut g =>
+        for j in 0..n {
+            let r = ui.Rect.new(area.x + 6.0, area.y + 6.0 + j.to_f32() * 32.0, 228.0, 32.0)
+            let res = g.click(id("suggest", j), r)
+            g.name(res, items[j].label)
+            if res.hovered && g.event is .Move { choice = j }
+            if choice == j { g.fill(r, g.c.active, 5.0) }
+            let cy = r.y + 16.0
+            let symbol = items[j].icon
+            if symbol == "image" || symbol == "spark" || symbol == "table" || symbol == "link" {
+                g.icon(r.x + 19.0, cy, 18.0, g.c.mint, symbol)
+            } else if start == 0 {
+                g.text_mid(r.x + 19.0, cy, symbol, bold(14.0), g.c.mint)
+            } else {
+                g.icon(r.x + 18.0, cy, 16.0, g.c.mint, "file")
+            }
+            g.text_to(r.x + 39.0, cy, r.right() - 6.0, items[j].label, font(16.0), g.c.body)
+            if res.clicked {
+                choice = j
+                accept = true
+            }
+        }
+    }
+    e.choice = choice
+    if accept {
+        let value = items[choice].value.clone()
+        if start == 0 { e.take_type(i, value) } else { e.take_link(i, start, value) }
+    }
+    accept
+}
+
+fn Editor.take_type(mut e: Editor, i: u64, value: str) {
+    if value == "live" {
+        let was = e.caret
+        e.put_caret(was)
+        e.live_menu = true
+        return
+    }
+    for p in providers() {
+        if p.1.scheme() != value { continue }
+        e.live_menu = false
+        e.dismissed = true
+        e.active = .None
+        e.action = .Some(.PickLive { block: i, provider: p.1 })
+        return
+    }
+    if value == "ai" {
+        let b = e.doc.blocks[i].clone()
+        b.text = ""
+        let was = e.caret
+        e.doc.change(i, i + 1, [b], was)
+        e.changed = true
+        e.caret = caret(i, 0)
+        e.dismissed = true
+        e.action = .Some(.Generate(i))
+        return
+    }
+    e.convert(i, value, true)
+}
+
+fn Editor.take_link(mut e: Editor, i: u64, start: u64, value: str) {
+    let b = e.doc.blocks[i].clone()
+    let end = source_at(b, e.caret.at)
+    if b.text[end..].starts_with("]]") { end += 2 }
+    let pos = Inline.new(b.text[..start - 2].clone()).text.len() + value.len()
+    b.text = "${b.text[..start]}${value}]]${b.text[end..]}"
+    e.set_block(i, b, pos)
+}
+
+/// Handles the keys that work on whole blocks. Returns whether one did.
+fn Editor.keyboard(mut e: Editor, mut g: Gui, i: u64, from: u64, to: u64, t: Galley) -> bool {
+    let shift = ui.Mods { shift: true }
+    let command = ui.Mods { cmd: true, shift: true }
+    let up = g.key(.Up, command)
+    if up || g.key(.Down, command) {
+        e.move_by_key(i, up, from)
+        return e.focus.is_some()
+    }
+    let b = e.doc.blocks[i].clone()
+    let kind = b.kind()
+    let code = kind == .Code
+    let (first, last) = e.visible()
+    let empty = from == to
+    if code && g.key(.Enter, CMD) {
+        e.insert_blank(i + 1)
+        return true
+    }
+    if !code && (g.key(.Enter, NONE) || g.key(.Enter, shift)) {
+        let child: Option<str> = if e.is_root(i) { .Some(e.child_indent()) } else { .None }
+        let pos = e.doc.split(i, from, to, child)
+        e.modified(pos)
+        return true
+    }
+    if empty && from == 0 && g.key(.Backspace, NONE) { return e.erase_start(mut g, i, b, first) }
+    if empty && from == t.job.text.len() && i + 1 < last && g.key(.Delete, NONE) { return e.erase_end(mut g, i, b) }
+    if !code && g.key(.Tab, NONE) {
+        b.prefix = "  ${b.prefix}"
+        e.set_block(i, b, from)
+        return true
+    }
+    if !code && g.key(.Tab, shift) {
+        b.prefix = b.prefix[std.num.min(b.indent().len(), 2)..].clone()
+        e.set_block(i, b, from)
+        return true
+    }
+    let row = t.row_of(from)
+    if empty && i > first && ((row == 0 && g.key(.Up, NONE)) || (from == 0 && g.key(.Left, NONE))) {
+        let prev = e.previous_visible(i)
+        while is_solid(e.doc.blocks[prev].kind()) {
+            if prev == first { return true }
+            prev = e.previous_visible(prev)
+        }
+        e.put_caret(caret(prev, std.u64.MAX))
+        return true
+    }
+    if empty && e.next_visible(i) < last && ((row + 1 == t.rows.len() && g.key(.Down, NONE)) || (from == t.job.text.len() && g.key(.Right, NONE))) {
+        let next = e.next_visible(i)
+        while next < last && is_solid(e.doc.blocks[next].kind()) { next = e.next_visible(next) }
+        if next < last { e.put_caret(caret(next, 0)) }
+        return true
+    }
+    for marker in ["**", "*"] {
+        if !g.cmd(if marker == "**" { 'b' } else { 'i' }) { continue }
+        if code { return false }
+        if empty {
+            let on = if e.typing is .Some(s) { s.0 == marker } else { false }
+            e.typing = if on { .None } else { .Some((marker.clone(), from, from)) }
+            return false
+        }
+        let inline = Inline.of(b)
+        // The inline parser cannot nest emphasis around links. Keep their targets.
+        if inline.contains_link(from, to) { return false }
+        let label = b.label().to_owned()
+        b.text = "${inline.slice(label, 0, from)}${marker}${inline.text[from..to]}${marker}${inline.slice(label, to, inline.text.len())}${b.text[label.len()..]}"
+        e.set_block(i, b, to)
+        return true
+    }
+    false
+}
+
+/// Backspace at the start of a block takes its marker away first, then joins it to the one before.
+fn Editor.erase_start(mut e: Editor, mut g: Gui, i: u64, b: emerald.core.Block, first: u64) -> bool {
+    if !b.prefix.is_empty() {
+        let plain = b.clone()
+        plain.prefix = ""
+        e.set_block(i, plain, 0)
+        return true
+    }
+    if i > first {
+        let prev = e.previous_visible(i)
+        if prev + 1 < i {
+            e.toggle_fold(prev)
+            e.put_caret(caret(i, 0))
+            return true
+        }
+        if !is_solid(e.doc.blocks[prev].kind()) || b.text.is_empty() {
+            let pos = e.doc.merge(i)
+            e.modified(pos)
+            return true
+        }
+    }
+    g.used = true
+    false
+}
+
+fn Editor.erase_end(mut e: Editor, mut g: Gui, i: u64, b: emerald.core.Block) -> bool {
+    if e.next_visible(i) > i + 1 {
+        e.toggle_fold(i)
+        e.put_caret(caret(i, std.u64.MAX))
+        return true
+    }
+    if is_solid(e.doc.blocks[i + 1].kind()) && !b.text.is_empty() {
+        g.used = true
+        return false
+    }
+    let pos = e.doc.merge(i + 1)
+    e.modified(pos)
+    true
+}
+
+fn is_grid_paste(s: str) -> bool {
+    // Leave indented text and fenced Markdown to the block editor.
+    let lines = std.text.lines_views(s)
+    let indented = true
+    for l in lines {
+        if !l.contains("\t") { return false }
+        if !l.starts_with("\t") { indented = false }
+    }
+    s.contains("\t") && !indented
+}
+
+const HINT: str = "Type / for blocks, [[ to link a note…"
+
+/// The block with the caret. Returns its height.
+fn Editor.edit(mut e: Editor, mut g: Gui, i: u64, key: u64, x: f32, y: f32, w: f32, idx: emerald.core.Index, focused: bool) -> f32 needs { Mac } {
+    if focused {
+        let at = e.caret.at
+        g.select(key, at, at)
+    }
+    let b = e.doc.blocks[i].clone()
+    let kind = b.kind()
+    let display = e.display_kind(i)
+    let (face, _, line) = typography(display, g.c)
+    let inline = Inline.of(b)
+    let visible = inline.text.clone()
+    let t = g.layout(inline.block_job(display, g.c), w)
+    let (from, to) = g.edit.range()
+    let changed = false
+    if g.focus == key {
+        if kind == .Text && b.text.is_empty() && g.pasted() is .Some(data) && is_grid_paste(data) {
+            g.used = true
+            e.set_block(i, emerald.core.Block.from_table(b.prefix.clone(), emerald.core.Table.from_tsv(data)), 0)
+            return line
+        }
+        e.caret = caret(i, std.num.min(g.edit.head, visible.len()))
+        let at = t.caret(e.caret.at)
+        let taken = e.suggest(mut g, idx, i, x + at.0, y + at.1 + line + 3.0)
+        if taken || e.keyboard(mut g, i, from, to, t) { return std.num.max(t.height, line) }
+        changed = g.type_into(mut visible, t, true, kind == .Code)
+    }
+    let area = ui.Rect.new(x, y, w, t.height)
+    let r = g.sense(key, area, true, true)
+    g.name(r, visible)
+    g.point_into(key, r, inline.text, t, x, y)
+    if g.focus != key {
+        e.active = .None
+    } else {
+        let head = g.edit.head
+        if head != e.caret.at || changed || focused {
+            let at = t.caret(std.num.min(head, t.job.text.len()))
+            g.show(ui.Rect.new(x, y + at.1 - 8.0, 2.0, line + 16.0), false)
+        }
+        e.caret = caret(i, head)
+        g.selection(t, x, y)
+    }
+    if visible.is_empty() && g.edit.composing.is_empty() { g.text_to(x, y + line / 2.0, x + w, HINT, face, g.c.dim) }
+    g.galley(x, y, t)
+    if g.focus == key { g.draw_caret(t, x, y, face) }
+    let stale = from != to || (if e.typing is .Some(s) { s.2 != from } else { false })
+    if g.focus != key || stale { e.typing = .None }
+    let height = t.height
+    g.keep(t)
+    if changed { e.typed(g.now, i, b, inline, visible, from) }
+    height
+}
+
+/// Takes text typed into the visible text of a block back to Markdown.
+fn Editor.typed(mut e: Editor, now: f64, i: u64, old: emerald.core.Block, inline: Inline, visible: str, from: u64) {
+    let b = old.clone()
+    let kind = b.kind()
+    let cursor = e.caret.at
+    if kind == .Code {
+        let fence = (emerald.core.cut(b.text, "\n") ?? (b.text[..], b.text[..0])).0.to_owned()
+        b.text = "${fence}\n${visible}\n```"
+    } else {
+        let label = b.label().to_owned()
+        let rest = b.text[label.len()..].clone()
+        let run = std.mem.replace(mut e.typing, .None)
+        let edited = if run is .Some(s) && cursor > s.2 && !visible.contains("\n") {
+            e.typing = .Some((s.0.clone(), s.1, cursor))
+            "${inline.slice(label, 0, s.1)}${s.0}${visible[s.1..cursor]}${s.0}${inline.slice(label, s.2, inline.text.len())}"
+        } else {
+            inline.edited(label, visible, cursor)
+        }
+        b.text = "${edited}${rest}"
+    }
+    e.choice = 0
+    e.live_menu = false
+    e.dismissed = false
+    if kind != .Code && b.text.contains("\n") {
+        let pieces = emerald.core.parse(b.text)
+        if pieces[0].table is .Some(t) {
+            pieces[0].prefix = "${b.indent()}${pieces[0].prefix}"
+            pieces[0].text = t.markdown(pieces[0].prefix)
+        } else {
+            pieces[0].prefix = "${b.prefix}${pieces[0].prefix}"
+        }
+        let last = i + pieces.len() - 1
+        e.doc.change(i, i + 1, pieces, caret(i, from))
+        e.modified(caret(last, std.u64.MAX))
+        return
+    }
+    let _ = b.autocomplete()
+    let shown = Inline.of(b).text
+    let reflow = shown != visible || is_solid(b.kind())
+    e.doc.edit(i, b, from, now)
+    e.changed = true
+    if reflow {
+        let tail = if visible.len() > cursor { visible.len() - cursor } else { 0 }
+        e.put_caret(caret(i, if shown.len() > tail { shown.len() - tail } else { 0 }))
+    }
+}

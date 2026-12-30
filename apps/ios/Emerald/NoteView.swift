@@ -5,6 +5,8 @@ private enum Panel: String, Identifiable {
     case inspector = "Outline & backlinks"
     case properties = "Properties"
     case table = "Edit table"
+    case picker = "Live Blocks"
+    case card = "Live Block"
     case image = "Photo"
     case switcher = "Switch note"
     case link = "Link note"
@@ -34,6 +36,8 @@ struct NoteView: View {
 
     @State private var tools = EditorTools()
     @State private var source = false
+    @State private var provider = LiveProvider.imdb
+    @State private var slash = false
     @State private var panel: Panel?
     @State private var attachment: PlacedBlock?
     @State private var selectedRange = NSRange()
@@ -60,12 +64,15 @@ struct NoteView: View {
                 }
                 MarkdownEditor(
                     text: visibleText, focused: $editing, tools: tools, source: source,
+                    liveVersion: LiveStore.shared.version,
+                    pickLive: { provider = $0; slash = true; show(.picker) },
                     inspect: inspect, follow: follow,
                     imageFile: { library.vault?.imageFile(note: draft.path, target: $0) }
                 )
                 .frame(maxWidth: 820)
                 if editing && !source {
                     WritingBar(tools: tools, photo: { choosingPhoto = true },
+                               live: { provider = .imdb; slash = false; show(.picker) },
                                link: { show(.link) }, zoom: focusBlock)
                 }
             } else { ProgressView() }
@@ -157,7 +164,11 @@ struct NoteView: View {
 
     private func inspect(_ block: PlacedBlock) {
         attachment = block
-        if case .table = block.block.kind { show(.table) } else { show(.image) }
+        switch block.block.kind {
+        case .table: show(.table)
+        case .live: show(.card)
+        default: show(.image)
+        }
     }
 
     @ViewBuilder private func panelContent(_ item: Panel) -> some View {
@@ -186,6 +197,58 @@ struct NoteView: View {
                         return
                     }
                     self.draft?.text = result
+                }
+            case .picker:
+                LivePicker(provider: provider) { markdown in
+                    panel = nil
+                    guard panelText == editor.view.text,
+                          let block = editor.blocks.last(where: { $0.start <= selectedRange.location }) else {
+                        library.message = "This note changed. Select the location again."
+                        return
+                    }
+                    if slash {
+                        editor.replace(block.range, with: markdown + "\n")
+                        editor.jump(block.start + markdown.utf16.count + 1)
+                    } else {
+                        editor.view.selectedRange = selectedRange
+                        editor.insertBelow(markdown)
+                    }
+                }
+            case .card:
+                if let attachment, case .live(let ref) = attachment.block.kind {
+                    let entry = editor.entry(for: ref)
+                    List {
+                        LiveCard(ref: ref, entry: entry, expanded: true).listRowInsets(EdgeInsets())
+                        if let url = URL(string: ref.url) {
+                            Link("Open on " + ref.provider.name, destination: url)
+                            Button("Copy link") { UIPasteboard.general.url = url; panel = nil }
+                        }
+                        Button("Copy Markdown") { UIPasteboard.general.string = attachment.text; panel = nil }
+                        NavigationLink("Change…") {
+                            LivePicker(provider: ref.provider) { markdown in
+                                panel = nil
+                                guard panelText == editor.view.text else {
+                                    library.message = "This note changed. Reopen the block."
+                                    return
+                                }
+                                editor.replace(attachment.range, with: markdown)
+                            }
+                        }
+                        Button("Refresh") {
+                            LiveStore.shared.load(ref, into: entry, force: true)
+                        }.disabled(entry.loading)
+                        NavigationLink("Live Block Settings") { LiveSettings() }
+                        Button("Remove block", role: .destructive) {
+                            panel = nil
+                            guard panelText == editor.view.text else {
+                                library.message = "This note changed. Reopen the block."
+                                return
+                            }
+                            var range = attachment.range
+                            if NSMaxRange(range) < editor.view.textStorage.length { range.length += 1 }
+                            editor.replace(range, with: "")
+                        }
+                    }
                 }
             case .image:
                 if let picture = attachment?.picture {

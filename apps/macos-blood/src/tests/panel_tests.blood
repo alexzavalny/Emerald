@@ -1,0 +1,205 @@
+/// Queries, settings and live cards.
+namespace emerald
+
+test "edit a cell of a query and open it again" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Mac } {
+        put("A.md", "---\r\nstatus: Draft\r\n---\r\n# Body\r\n")?
+        let t = bench()
+        assert t.submit(.Query, "Episodes")
+        t.click_text("Draft")
+        t.cmd('a')
+        t.text("Published")
+        t.key(.Enter)
+        let raw = "---\r\nstatus: \"Published\"\r\n---\r\n# Body\r\n"
+        assert saved("A.md") == raw
+        assert t.md() == raw
+        t.cmd('w')
+        assert t.s.app.active_query.is_none()
+        let t = bench()
+        assert t.s.app.idx.queries.contains("Episodes.query")
+        t.s.app.open_query("Episodes.query")
+        assert t.s.app.active_query.is_some()
+        assert t.submit(.Rename, "Episodes.query", .Some("Videos"))
+        let path = if t.s.app.active_query is .Some(q) { q.path.clone() } else { "" }
+        assert path == "Videos.query"
+        assert t.submit(.Delete, "Videos.query")
+        assert t.s.app.active_query.is_none()
+        assert saved("A.md") == raw
+    }
+}
+
+test "a new note of a query takes typing at once" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Mac } {
+        put("A.md", "Home")?
+        let t = bench()
+        assert t.submit(.Query, "Episodes")
+        t.click(1200.0, 87.0) // + New note
+        t.text("Pilot")
+        t.key(.Enter)
+        assert is_file("Pilot.md")
+        assert t.s.app.active_query.is_some()
+    }
+}
+
+test "add and remove the filters of a query" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Mac } {
+        put("A.md", "---\nplace: Riga\n---\n")?
+        // Saved before queries could hold more than one filter.
+        put("Trips.query", "{\"columns\":[\"place\"],\"folder\":\"\",\"filter\":\"place\",\"contains\":\"rig\",\"sort\":\"\",\"descending\":false}")?
+        let t = bench()
+        t.s.app.open_query("Trips.query")
+        assert t.s.app.active_query.is_some()
+        t.run()
+        assert t.find("1 note").len() == 1
+        t.click_text("+ Filter")
+        t.click_text("Contains…")
+        t.text("oslo")
+        assert saved("Trips.query").contains("\"oslo\"")
+        assert t.find("0 notes").len() == 1
+        // Removing the first filter keeps the second one.
+        let at = t.find("rig")[0]
+        t.click(at.0 + 165.0, at.1)
+        let now = saved("Trips.query")
+        assert !now.contains("rig") && now.contains("\"oslo\"")
+        assert !now.contains("\"more\"")
+    }
+}
+
+test "settings switch the theme" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Mac } {
+        put("A.md", "Text")?
+        let t = bench()
+        t.s.app.panel = .Some(Panel.settings())
+        t.run()
+        t.click_text("Light")
+        assert t.s.app.prefs.light == .Some(true)
+        assert t.s.gui.c.light
+        t.click_text("Dark")
+        assert t.s.app.prefs.light == .Some(false)
+        assert !t.s.gui.c.light
+        t.click_text("System")
+        assert t.s.app.prefs.light.is_none()
+    }
+}
+
+test "keys typed in the settings never reach a note" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Mac } {
+        put("Ideas.md", "Original")?
+        let t = bench()
+        t.cmd(',')
+        assert t.s.app.panel.is_some()
+        t.text("fake-key")
+        t.key(.Escape)
+        assert t.s.app.panel.is_none()
+        assert t.md() == "Original"
+        t.cmd('n')
+        t.text("Draft")
+        t.key(.Enter)
+        t.text("/ai")
+        t.key(.Enter)
+        assert t.s.app.panel.is_some()
+        t.text("fake-key")
+        assert t.md() == ""
+    }
+}
+
+fn Bench.offer(mut b: Bench, key: str, id: str, title: str) {
+    b.s.app.live.searches.push((key.clone(), b.now, [emerald.live.Hit { id: id.clone(), title: title.clone(), subtitle: "" }]))
+}
+
+fn Bench.start_note(mut b: Bench, command: str) needs { Mac, std.sys.Fs, std.sys.Clock } {
+    b.cmd('n')
+    b.text("Cards")
+    b.key(.Enter)
+    b.text(command)
+}
+
+test "a movie card: key, search, cache and undo" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Mac } {
+        std.sys.Fs.make_dir_all("/v")?
+        std.sys.Fs.make_dir_all("/cache/imdb")?
+        std.sys.Fs.write("/cache/imdb/tt0133093.json", b"{\"Title\":\"The Matrix\",\"imdbID\":\"tt0133093\",\"Year\":\"1999\",\"Plot\":\"A computer hacker discovers the truth.\",\"imdbRating\":\"8.7\",\"Director\":\"Wachowskis\",\"Actors\":\"Keanu Reeves\"}")?
+        let t = bench()
+        t.start_note("/live")
+        t.key(.Enter)
+        assert t.s.app.picker.is_none()
+        t.key(.Enter)
+        assert t.s.app.picker.is_some() && t.s.app.panel.is_some()
+        t.text("test-key")
+        t.key(.Enter)
+        assert t.s.app.live.service.configured()
+        assert t.s.app.panel.is_none()
+        assert t.md() == "/live"
+        t.offer("imdb:matrix", "tt0133093", "The Matrix")
+        t.text("matrix")
+        t.key(.Enter)
+        assert t.s.app.picker.is_none()
+        assert t.md() == "![The Matrix](imdb:tt0133093)\n"
+        assert t.s.app.live.entries[0].card.is_some()
+        t.run()
+        assert t.find("The Matrix").len() > 0
+        t.cmd('z')
+        assert t.md() == "/live"
+    }
+}
+
+test "the live menu takes the pointer" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Mac } {
+        std.sys.Fs.make_dir_all("/v")?
+        let t = bench()
+        t.start_note("/live")
+        for _ in 0..2u64 {
+            t.run()
+            let r = t.s.gui.layers[t.s.gui.layers.len() - 1].rect
+            t.click(r.x + r.w / 2.0, r.y + 21.0)
+        }
+        assert t.s.app.picker.is_some()
+    }
+}
+
+test "a chess result and a player" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Mac } {
+        std.sys.Fs.make_dir_all("/v")?
+        std.sys.Fs.make_dir_all("/cache/chess-results")?
+        std.sys.Fs.make_dir_all("/cache/fide")?
+        std.sys.Fs.write("/cache/chess-results/1234567-12.json", b"{\"tournament\":{\"name\":\"Riga Open\"},\"player\":{\"title\":\"WFM\",\"federation\":\"LAT\",\"performance_rating\":2105},\"results\":{\"tournament_id\":\"1234567\",\"start_number\":\"12\",\"player\":{\"name\":\"Doe, Jane\",\"points\":1.5,\"rank\":14},\"games\":[{\"round\":1,\"color\":\"black\",\"opponent_name\":\"Roe, Richard\",\"opponent_rating\":1984,\"result\":\"1\"},{\"round\":3,\"color\":\"black\",\"opponent_name\":\"Low, Max\",\"opponent_rating\":2210,\"result\":null}]}}")?
+        std.sys.Fs.write("/cache/fide/1503014.json", b"{\"id\":1503014,\"name\":\"Carlsen, Magnus\",\"federation\":\"NOR\",\"title\":\"GM\",\"year\":1990,\"standard\":2800,\"rapid\":2801,\"blitz\":2802}")?
+        let t = bench()
+        t.offer("chess-results:Jane", "1234567/12", "Jane Doe · Riga Open")
+        t.start_note("/chess")
+        t.key(.Enter)
+        t.text("Jane")
+        t.key(.Enter)
+        assert t.md() == "![Jane Doe · Riga Open](chess-results:1234567/12)\n"
+        assert t.s.app.live.entries[0].card.is_some()
+        t.run()
+        t.cmd('z')
+        assert t.md() == "/chess"
+        t.s.app.editor = Editor.new("")
+        t.run()
+        t.offer("fide:Magnus", "1503014", "Magnus Carlsen")
+        t.text("/fide")
+        t.key(.Enter)
+        assert t.s.app.panel.is_none()
+        t.text("Magnus")
+        t.key(.Enter)
+        assert t.md() == "![Magnus Carlsen](fide:1503014)\n"
+        assert t.s.app.live.entries[1].card.is_some()
+        t.cmd('z')
+        assert t.md() == "/fide"
+    }
+}
+
+test "about opens and closes without touching the note" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Mac } {
+        put("A.md", "Text")?
+        let t = bench()
+        t.s.app.prompt(.About, "")
+        t.run()
+        assert t.find("About Emerald").len() == 1
+        assert t.find("Cancel").is_empty()
+        t.key(.Enter)
+        assert t.s.app.dialog.is_none()
+        assert t.md() == "Text"
+    }
+}

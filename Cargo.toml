@@ -1,6 +1,6 @@
 [workspace]
-members = ["crates/live-blocks", "crates/core", "apps/macos", "apps/ios/bridge"]
-default-members = ["crates/live-blocks", "crates/core", "apps/macos"]
+members = ["crates/live-blocks", "crates/core", "apps/ios/bridge"]
+default-members = ["crates/live-blocks", "crates/core"]
 resolver = "3"
 
 [profile.release]

@@ -1,0 +1,196 @@
+/// Everything Emerald knows about the files in a vault.
+namespace emerald.core
+
+pub struct Note {
+    pub path: str,
+    pub properties: Properties,
+    pub text: str,
+    pub search: SearchText,
+    /// The target of each wiki link, and the line it stands on.
+    pub links: Vec<(str, str)>,
+}
+
+pub struct Index {
+    /// Sorted by path.
+    pub notes: Vec<Note> = [],
+    pub queries: Vec<str> = [],
+    pub images: Vec<str> = [],
+    pub folders: Vec<str> = [],
+    pub errors: u64 = 0,
+    /// Note paths by lowercased title.
+    names: Map<str, Vec<str>> = Map.new<str, Vec<str>>(),
+}
+
+/// Where `x` stands in a sorted list, or where it belongs.
+fn slot(list: Vec<str>, x: str) -> (u64, bool) {
+    let lo: u64 = 0
+    let hi = list.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if list[mid] < x { lo = mid + 1 } else { hi = mid }
+    }
+    (lo, lo < list.len() && list[lo] == x)
+}
+
+pub fn contains_path(list: Vec<str>, x: str) -> bool { slot(list, x).1 }
+
+pub fn add_path(mut list: Vec<str>, x: str) {
+    let at = slot(list, x)
+    if !at.1 { list.insert(at.0, x.clone()) ?? () }
+}
+
+pub fn remove_path(mut list: Vec<str>, x: str) {
+    let at = slot(list, x)
+    if at.1 { let _ = list.remove(at.0) ?? "" }
+}
+
+fn Index.slot(idx: Index, path: str) -> (u64, bool) {
+    let lo: u64 = 0
+    let hi = idx.notes.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if idx.notes[mid].path < path { lo = mid + 1 } else { hi = mid }
+    }
+    (lo, lo < idx.notes.len() && idx.notes[lo].path == path)
+}
+
+pub fn Index.note(idx: Index, path: str) -> Option<view Note> from { idx } {
+    let at = idx.slot(path)
+    if at.1 { idx.notes.get_view(at.0) } else { .None }
+}
+
+pub fn Index.has(idx: Index, path: str) -> bool { idx.slot(path).1 }
+
+pub fn Index.scan(root: str) -> Index needs { std.sys.Fs } {
+    let idx = Index {}
+    idx.read_dir(root, "")
+    idx
+}
+
+fn Index.read_dir(mut idx: Index, root: str, dir: str) needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(if dir.is_empty() { root.clone() } else { "${root}/${dir}" })? } catch {
+        std.sys.IoError { .. } => {
+            idx.errors += 1
+            return
+        }
+    }
+    for item in entries {
+        if item.name.starts_with(".") { continue }
+        let path = if dir.is_empty() { item.name.clone() } else { "${dir}/${item.name}" }
+        if item.kind == .Dir {
+            add_path(mut idx.folders, path)
+            idx.read_dir(root, path)
+        } else if item.kind != .File {
+            continue
+        } else if path.ends_with(".query") {
+            add_path(mut idx.queries, path)
+        } else if is_image(path) {
+            add_path(mut idx.images, path)
+        } else if std.text.ascii_lower_str(path).ends_with(".md") {
+            let text: Option<str> = try std.sys.Fs.read_text("${root}/${path}")
+            if text is .Some(t) { idx.insert(path, t) } else { idx.errors += 1 }
+        }
+    }
+}
+
+pub fn Index.add_folders(mut idx: Index, path: str) {
+    let dir = folder(path).to_owned()
+    while !dir.is_empty() {
+        add_path(mut idx.folders, dir)
+        dir = folder(dir).to_owned()
+    }
+}
+
+pub fn Index.insert_image(mut idx: Index, path: str) {
+    idx.add_folders(path)
+    add_path(mut idx.images, path)
+}
+
+fn is_fence(line: str) -> bool { std.text.trim_start_view(line).starts_with("```") }
+
+fn find_links(text: str) -> Vec<(str, str)> {
+    let links: Vec<(str, str)> = []
+    if !text.contains("[[") { return links }
+    let code = false
+    for line in std.text.lines_views(text) {
+        if is_fence(line) {
+            code = !code
+            continue
+        }
+        if code { continue }
+        let at: u64 = 0
+        while true {
+            let open = line.find_from("[[", at) ?? break
+            let next = line.find_from("[[", open + 2) ?? line.len()
+            at = open + 2
+            let target = wiki_target((cut(line[at..next], "]]") ?? continue).0)
+            if !target.is_empty() { links.push((target.to_owned(), take_chars(line, 180).to_owned())) }
+        }
+    }
+    links
+}
+
+pub fn Index.insert(mut idx: Index, path: str, text: str) {
+    let at = idx.slot(path)
+    if !at.1 {
+        idx.names.push_entry(std.text.lower(title(path)), path.clone())
+        idx.add_folders(path)
+    }
+    let note = Note {
+        path: path.clone(),
+        properties: Properties.split(text).0,
+        search: SearchText.new(path, text),
+        links: find_links(text),
+        text: text.clone(),
+    }
+    if at.1 { idx.notes[at.0] = note } else { idx.notes.insert(at.0, note) ?? () }
+}
+
+pub fn Index.remove(mut idx: Index, path: str) {
+    let at = idx.slot(path)
+    if !at.1 { return }
+    idx.notes.retain { n => n.path != path }
+    let _ = idx.names.modify(std.text.lower(title(path))) { mut paths => paths.retain { p => p != path } }
+}
+
+pub fn wiki_target(link: str) -> view str {
+    let whole: view str = if cut(link, "\\|") is .Some(p) { p.0 } else { link[..] }
+    let end = std.text.skip_bytes(whole, 0) { b => b != '|' && b != '#' }
+    std.text.trim_view(whole[..end])
+}
+
+/// The note a wiki link in `from` leads to. Notes in the same folder come first.
+pub fn Index.resolve(idx: Index, from: str, link: str) -> Option<view str> from { idx } {
+    let whole = wiki_target(link)
+    let target = before(whole, ".md") ?? whole
+    let options = idx.names.get_view(std.text.lower(file_name(target))) ?? return .None
+    let nested = target.contains("/")
+    let dir = if nested { folder(target) } else { folder(from) }
+    let best: u64 = 0
+    for i in 0..options.len() {
+        if std.text.eq_ignore_ascii_case(folder(options[i]), dir) { return .Some(options[i][..]) }
+        if options[i] < options[best] { best = i }
+    }
+    if nested || options.is_empty() { .None } else { .Some(options[best][..]) }
+}
+
+/// The shortest name that links to the note.
+pub fn Index.link_name(idx: Index, path: str) -> view str from { path } {
+    let shared = if idx.names.get_view(std.text.lower(title(path))) is .Some(paths) { paths.len() > 1 } else { false }
+    if shared { path[..path.len() - 3] } else { title(path) }
+}
+
+/// Notes that link to `current`, each with the line of its first link.
+pub fn Index.backlinks(idx: Index, current: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for note in idx.notes {
+        if note.path == current { continue }
+        for link in note.links {
+            if (idx.resolve(note.path, link.0) ?? "") == current {
+                out.push((note.path.clone(), link.1.clone()))
+                break
+            }
+        }
+    }
+    out
+}

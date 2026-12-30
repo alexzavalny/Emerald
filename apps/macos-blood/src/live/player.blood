@@ -1,0 +1,91 @@
+/// Chess players from FIDE, by way of Lichess.
+namespace emerald.live
+
+const PLAYERS: str = "https://lichess.org/api/fide/player"
+
+@derive(std.Json)
+pub struct Player {
+    pub id: u32,
+    pub name: str,
+    pub federation: Option<str>,
+    pub title: Option<str>,
+    pub year: Option<u16>,
+    pub standard: Option<u16>,
+    pub rapid: Option<u16>,
+    pub blitz: Option<u16>,
+    pub photo: Option<Photo>,
+}
+
+@derive(std.Json)
+pub struct Photo { pub medium: str, pub credit: Option<str> }
+
+fn Player.hit(p: Player) -> Hit {
+    let details: Vec<str> = []
+    if p.title is .Some(s) { details.push(s.clone()) }
+    if p.federation is .Some(s) { details.push(s.clone()) }
+    if p.year is .Some(n) && n > 0 { details.push("${n}") }
+    if p.standard is .Some(n) && n > 0 { details.push("${n} classical") }
+    details.push("ID ${p.id}")
+    Hit { id: "${p.id}", title: display_name(p.name), subtitle: std.text.join(details, "  ·  ") }
+}
+
+fn player_id(query: str) -> Option<str> {
+    let bare = query.replace("https://", "").replace("http://", "")
+    let id = query.clone()
+    for prefix in ["ratings.fide.com/profile/", "lichess.org/fide/", "ratings.fide.com/card.phtml?event="] {
+        if emerald.core.after(bare, prefix) is .Some(rest) { id = segment(rest) }
+    }
+    if emerald.core.Provider.Fide.valid(id) { .Some(id) } else { .None }
+}
+
+fn parse_player(bytes: [u8], id: str) -> Player fails { emerald.core.Fail } {
+    let p: Player = std.json.decode_bytes<Player>(bytes) ?? fail trouble("Invalid player details.")
+    if "${p.id}" != id || p.name.trim().is_empty() { fail trouble("Invalid player details.") }
+    p
+}
+
+fn ask(mut open_at: u64, url: str, params: [(str, str)]) -> Vec<u8> needs { emerald.Mac, std.sys.Clock } fails { emerald.core.Fail } {
+    if open_at > std.sys.Clock.now() { fail trouble("Lichess is busy. Retry in a minute.") }
+    try { fetch(url, params, 512 << 10)? } catch {
+        emerald.core.Fail { message, exists } => {
+            if message != RATE_LIMIT { fail emerald.core.Fail { message, exists } }
+            open_at = std.sys.Clock.now() + 60000000000
+            fail trouble("Lichess is busy. Retry in a minute.")
+        }
+    }
+}
+
+/// Lichess asks for one request at a time, and for a pause of a minute after a 429.
+fn lichess(gate: std.sync.Mutex<u64>, url: str, params: [(str, str)]) -> Vec<u8> needs { emerald.Mac, std.sys.Clock } fails { emerald.core.Fail } {
+    let answer = std.sync.Mutex.with(gate, |mut open_at| try ask(mut open_at, url, params))
+    answer?
+}
+
+fn player_json(gate: std.sync.Mutex<u64>, id: str) -> Vec<u8> needs { emerald.Mac, std.sys.Clock } fails { emerald.core.Fail } { lichess(gate, "${PLAYERS}/${id}", [])? }
+
+fn Service.search_players(s: Service, gate: std.sync.Mutex<u64>, q: str) -> Vec<Hit> needs { emerald.Mac, std.sys.Fs, std.sys.Clock } fails { emerald.core.Fail } {
+    if player_id(q) is .Some(id) {
+        let bytes = player_json(gate, id)?
+        let p = parse_player(bytes, id)?
+        s.cache(.Fide).write(card_file(id, "json"), bytes)
+        return [p.hit()]
+    }
+    if q.contains("://") || q.starts_with("ratings.fide.com/") || emerald.core.digits(q) { fail trouble("Enter a FIDE profile link or numeric ID.") }
+    if std.text.char_count(q) < 3 { fail trouble("Type at least three letters.") }
+    let bytes = lichess(gate, PLAYERS, [("q", q.clone())])?
+    let players: Vec<Player> = std.json.decode_bytes<Vec<Player>>(bytes) ?? fail trouble("Invalid Lichess response.")
+    [p.hit() for p in players if emerald.core.Provider.Fide.valid("${p.id}") && !p.name.trim().is_empty()]
+}
+
+test "FIDE links and partial players" {
+    for s in ["1503014", "https://ratings.fide.com/profile/1503014/", "https://lichess.org/fide/1503014/magnus-carlsen", "ratings.fide.com/card.phtml?event=1503014"] {
+        assert (player_id(s) ?? "") == "1503014"
+    }
+    assert player_id("https://example.com/profile/1503014") is .None
+    let raw = b"{\"id\":8700761,\"name\":\"Hampus, Sorensen\",\"federation\":\"ZAM\",\"year\":null}"
+    let p = parse_player(raw, "8700761")?
+    assert display_name(p.name) == "Sorensen Hampus"
+    assert p.standard is .None
+    let refused = try { let _ = parse_player(raw, "1503014")?; false } catch { emerald.core.Fail { .. } => true }
+    assert refused
+}

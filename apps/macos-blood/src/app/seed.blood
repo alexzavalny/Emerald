@@ -1,0 +1,20 @@
+/// The notes of a new vault.
+namespace emerald
+
+/// Fills a new vault. `resources` holds the pictures and texts that ship with the app.
+pub fn seed(root: str, resources: str) needs { std.sys.Fs } fails { emerald.core.Fail } {
+    try { std.sys.Fs.make_dir_all(root)? } catch { std.sys.IoError { kind, path } => fail emerald.core.Fail.from_io(std.sys.IoError { kind, path }) }
+    for (file, path) in [("Alpine.png", "Assets/Alpine.png"), ("welcome.md", emerald.core.HOME), ("shortcuts.md", "Notes/Block shortcuts.md")] {
+        let bytes = try { std.sys.Fs.read("${resources}/${file}")? } catch { std.sys.IoError { kind, path } => fail emerald.core.Fail.from_io(std.sys.IoError { kind, path }) }
+        emerald.core.create(root, path, bytes)?
+    }
+    for (path, body) in [
+        ("Notes/Linked thinking.md", "## A trail of ideas\nFollow a link to read a related note. Backlinks show which notes led here.\n\n## Try it\nType two opening brackets, then choose a note. You can also give a link an alias, like [[Welcome to Emerald|home]].\n\n#writing #ideas\n"),
+        ("Notes/Reading list.md", "## On the shelf\n- [ ] A Field Guide to Getting Lost — Rebecca Solnit\n- [ ] The Creative Act — Rick Rubin\n- [x] A Room of One’s Own — Virginia Woolf\n\n#books\n"),
+        ("Projects/Weekend hike.md", "## Alpine lake trail\nLeave before sunrise. Pack a thermos, a map and a pencil for [[Field notes]].\n\n## Checklist\n- [x] Check the weather\n- [ ] Download the trail map\n- [ ] Charge the camera\n\n#outdoors\n"),
+        ("Projects/Studio refresh.md", "## A quieter desk\n- Move the desk closer to the window\n- Put the [[Reading list]] on the shelf\n- [ ] Find a warm reading light\n\n#home\n"),
+        ("Journal/Field notes.md", "## At the lake\nThe last patch of light slipped behind the ridge. For a moment the lake was the only bright part of the valley.\n\nThe cover in [[Welcome to Emerald]] reminds me of this place.\n\n#outdoors #journal\n"),
+        ("Journal/Weekly review.md", "## Looking back\n- What gave me energy?\n- What can I let go of?\n\n## Next week\n- [ ] Make a plan for the [[Weekend hike]]\n- [ ] Try the checklist in [[Welcome to Emerald]]\n\n#journal\n"),
+        ("Ideas.md", "## Seeds\n- A small atlas of places to sit and think\n- A photo essay about the [[Weekend hike]]\n- A shelf of books about walking\n\n#ideas\n"),
+    ] { emerald.core.create(root, path, std.bytes.of_str(body))? }
+}

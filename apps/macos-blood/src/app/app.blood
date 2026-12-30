@@ -1,0 +1,485 @@
+/// The state of the app, and what it does with notes.
+namespace emerald
+
+const CLOCK_ERROR: str = "The system clock cannot be read."
+
+@derive(std.Json)
+pub struct Prefs {
+    pub root: str = "",
+    pub current: str = "",
+    pub tabs: Vec<str> = [],
+    pub closed_all: bool = false,
+    /// The folded blocks of each note. Older versions kept another format under `folds`.
+    folded: Vec<Folds> = [],
+    /// Sorted.
+    pub favorites: Vec<str> = [],
+    pub collapsed: Vec<str> = [],
+    pub hide_left: bool = false,
+    pub solid_sidebar: bool = false,
+    /// Follows the system when missing.
+    pub light: Option<bool> = .None,
+    pub hide_right: bool = false,
+}
+
+@derive(std.Json)
+struct Folds { path: str, blocks: Vec<Vec<u64>> }
+
+@derive(Copy, Eq)
+pub enum Dialog { Search, New, Query, Folder, Rename, Delete, Copy, Reload, Help, About }
+
+pub struct App {
+    pub prefs: Prefs,
+    /// Where settings are kept. Empty when a path was given, because such a session leaves none.
+    pub config: str = "",
+    /// Seconds since the app started.
+    pub now: f64 = 0.0,
+    pub idx: emerald.core.Index = emerald.core.Index {},
+    /// Counts scans, so that a result that is out of date is dropped.
+    pub scan_no: u64 = 0,
+    pub scanning: bool = false,
+    pub scan_wanted: bool = false,
+    tree: Vec<(str, bool)> = [],
+    backlinks: Vec<(str, str)> = [],
+    pub editor: Editor,
+    parked: Vec<(str, Editor)> = [],
+    original: str = "",
+    words: u64 = 0,
+    pub dirty: Option<f64> = .None,
+    pub failed: bool = false,
+    back: Vec<str> = [],
+    forward: Vec<str> = [],
+    active_query: Option<Query> = .None,
+    /// Shown in place of the note, like a query.
+    active_image: Option<(str, Option<Loaded>)> = .None,
+    pub pictures: Pictures = Pictures {},
+    graph: bool = false,
+    graph_view: Graph = Graph {},
+    pub live: Live,
+    picker: Option<Picker> = .None,
+    pub panel: Option<Panel> = .None,
+    pub dialog: Option<Dialog> = .None,
+    target: str = "",
+    target_dir: bool = false,
+    query: str = "",
+    results: Vec<emerald.core.Hit> = [],
+    choice: u64 = 0,
+    first: bool = false,
+    pub error: str = "",
+    first_tab: u64 = 0,
+    /// The file or folder being dragged in the sidebar.
+    held: Option<(str, bool)> = .None,
+    scrolled_at: f64 = 0.0,
+    pub theme_changed: bool = true,
+}
+
+pub fn App.new(move prefs: Prefs, config: str, move service: emerald.live.Service) -> App {
+    App { prefs, config: config.clone(), editor: Editor.new(""), live: Live { service } }
+}
+
+pub fn load_prefs(config: str) -> Prefs needs { std.sys.Fs } {
+    let bytes = (try std.sys.Fs.read("${config}/prefs.json")).ok() ?? return Prefs {}
+    (try std.json.decode_bytes<Prefs>(bytes)).ok() ?? Prefs {}
+}
+
+pub fn App.persist(mut a: App) needs { std.sys.Fs } {
+    a.remember_folds()
+    if a.config.is_empty() { return }
+    if (try std.sys.Fs.make_dir_all(a.config)).is_err() { return }
+    let _ = (try std.sys.Fs.write_atomic("${a.config}/prefs.json", std.bytes.of_str(std.json.encode(a.prefs)))).is_ok()
+}
+
+fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let st = (try std.sys.Fs.stat(path)).ok() ?? return false
+    st.kind == .Dir
+}
+
+/// Reads the vault again in the background.
+pub fn App.refresh(mut a: App) needs { std.sys.Fs } {
+    if !is_dir(a.prefs.root) {
+        a.error = "Cannot open ${a.prefs.root}. Choose a folder with ⌘ O."
+        return
+    }
+    a.scan_no += 1
+    a.scanning = true
+    a.scan_wanted = true
+}
+
+/// Forgets a scan that started before a change to the files.
+fn App.drop_scan(mut a: App) {
+    a.scan_no += 1
+    a.scanning = false
+    a.scan_wanted = false
+}
+
+pub fn App.accept_scan(mut a: App, no: u64, move idx: emerald.core.Index) needs { std.sys.Fs } {
+    if no != a.scan_no || !a.scanning { return }
+    a.scanning = false
+    let first_scan = a.idx.notes.is_empty()
+    a.idx = idx
+    if a.idx.errors > 0 { a.error = "Skipped ${a.idx.errors} unreadable files or folders." }
+    // Files may have changed since they were loaded.
+    a.pictures.ready = []
+    let gone = if a.active_image is .Some(open) { !emerald.core.contains_path(a.idx.images, open.0) } else { false }
+    if gone { a.active_image = .None }
+    let current = a.prefs.current.clone()
+    let clean = a.dirty.is_none()
+    // The first path is a preference, not a loaded editor to keep.
+    if first_scan && clean { a.prefs.current = "" }
+    a.prefs.tabs = [p.clone() for p in a.prefs.tabs if a.idx.has(p) || (p == current && !clean)]
+    let old = std.mem.replace(mut a.parked, [])
+    for p in move old { if a.idx.has(p.0) { a.parked.push(p) } }
+    if clean {
+        let text: Option<str> = if a.idx.note(current) is .Some(note) { .Some(note.text.clone()) } else { .None }
+        if text is .Some(body) {
+            if first_scan || a.original != body { a.load(current, body) }
+        } else {
+            let next = a.first_open()
+            if !a.prefs.closed_all && next is .Some(path) {
+                let body = a.text_of(path)
+                a.load(path, body)
+            } else if !a.prefs.current.is_empty() || a.idx.notes.is_empty() {
+                a.clear_note()
+            }
+        }
+    }
+    a.rebuild()
+    a.persist()
+}
+
+/// The first tab, or the first note without tabs.
+fn App.first_open(a: App) -> Option<str> {
+    if a.prefs.tabs.len() > 0 { return .Some(a.prefs.tabs[0].clone()) }
+    if a.idx.notes.is_empty() { .None } else { .Some(a.idx.notes[0].path.clone()) }
+}
+
+fn App.text_of(a: App, path: str) -> str { if a.idx.note(path) is .Some(note) { note.text.clone() } else { "" } }
+
+fn hidden(collapsed: Vec<str>, path: str) -> bool {
+    let dir = emerald.core.folder(path).to_owned()
+    while !dir.is_empty() {
+        if emerald.core.contains_path(collapsed, dir) { return true }
+        dir = emerald.core.folder(dir).to_owned()
+    }
+    false
+}
+
+/// Sorts folders before the files beside them, and both by name.
+fn tree_key(path: str, is_dir: bool) -> str {
+    let parts = std.text.split_views(path, "/")
+    let out = ""
+    for i in 0..parts.len() {
+        out.push(if i + 1 == parts.len() && !is_dir { "1" } else { "0" })
+        out.push(std.text.lower(parts[i]))
+        out.push("\0")
+    }
+    out
+}
+
+/// Updates everything that is derived from the index.
+fn App.rebuild(mut a: App) {
+    let rows: Vec<(str, str, bool)> = []
+    for dir in a.idx.folders { if !hidden(a.prefs.collapsed, dir) { rows.push((tree_key(dir, true), dir.clone(), true)) } }
+    for note in a.idx.notes { if !hidden(a.prefs.collapsed, note.path) { rows.push((tree_key(note.path, false), note.path.clone(), false)) } }
+    for path in a.idx.images { if !hidden(a.prefs.collapsed, path) { rows.push((tree_key(path, false), path.clone(), false)) } }
+    rows.sort_by { x, y => x.0.cmp(y.0) }
+    a.tree = [(r.1.clone(), r.2) for r in rows]
+    a.connections()
+    if a.dialog == .Some(.Search) { a.results = a.idx.search(a.query) }
+}
+
+fn App.connections(mut a: App) {
+    a.backlinks = a.idx.backlinks(a.prefs.current)
+    a.graph_view = Graph.new(a.idx, a.prefs.current, a.graph, a.backlinks)
+}
+
+fn App.parked_at(a: App, path: str) -> Option<u64> { a.parked.find_index { p => p.0 == path } }
+
+fn App.unpark(mut a: App, path: str) -> Option<Editor> {
+    let i = a.parked_at(path) ?? return .None
+    let found = (try a.parked.remove(i)).ok() ?? return .None
+    .Some(found.1)
+}
+
+fn App.count_words(a: App) -> u64 { if a.editor.source is .Some(text) { Document.new(text).word_count() } else { a.editor.doc.word_count() } }
+
+fn App.load(mut a: App, path: str, body: str) {
+    a.remember_folds()
+    let kept = a.unpark(path)
+    let editor = Editor.new(body)
+    let fresh = true
+    if move kept is .Some(e) {
+        if e.markdown() == body {
+            editor = e
+            fresh = false
+        }
+    }
+    if fresh { for f in a.prefs.folded { if f.path == path { editor.doc.restore_folds([(p[0], p[1]) for p in f.blocks if p.len() == 2]) } } }
+    let previous = std.mem.replace(mut a.editor, editor)
+    if path != a.prefs.current && a.prefs.tabs.contains(a.prefs.current) {
+        previous.park()
+        a.parked.push((a.prefs.current.clone(), previous))
+    }
+    if !path.is_empty() {
+        a.prefs.closed_all = false
+        if !a.prefs.tabs.contains(path) { a.prefs.tabs.push(path.clone()) }
+    }
+    a.prefs.current = path.clone()
+    a.original = body.clone()
+    a.words = a.count_words()
+    a.graph = false
+    a.failed = false
+    a.dirty = .None
+}
+
+fn App.clear_note(mut a: App) { a.load("", "") }
+
+/// Writes the open note. Returns false, with a message, when its file cannot be written.
+pub fn App.save(mut a: App) -> bool needs { std.sys.Fs } {
+    if a.dirty.is_none() && !a.editor.changed { return true }
+    let content = a.editor.markdown()
+    if content != a.original {
+        let path = a.prefs.current.clone()
+        try {
+            emerald.core.replace(emerald.core.checked(a.prefs.root, path)?, std.bytes.of_str(content), .Some(a.original.clone()))?
+        } catch {
+            emerald.core.Fail { message, .. } => {
+                a.error = "Couldn't save. ${message}"
+                a.failed = true
+                return false
+            }
+        }
+        // A scan that started before this write can still hold the old file.
+        if !a.idx.notes.is_empty() { a.drop_scan() }
+        a.idx.insert(path, content)
+        a.words = a.count_words()
+        a.original = content
+        a.connections()
+    }
+    if a.failed { a.error = "" }
+    a.failed = false
+    a.dirty = .None
+    a.editor.changed = false
+    true
+}
+
+fn read_note(root: str, path: str) -> str needs { std.sys.Fs } fails { emerald.core.Fail } {
+    let file = emerald.core.checked(root, path)?
+    try { std.sys.Fs.read_text(file)? } catch {
+        std.sys.IoError { kind, path: p } => fail emerald.core.Fail.from_io(std.sys.IoError { kind, path: p })
+        std.Malformed { .. } => fail emerald.core.Fail { message: "The file is not UTF-8 text." }
+    }
+}
+
+/// Opens a note. `record` adds the one before to the history.
+fn App.open(mut a: App, path: str, record: bool) -> bool needs { std.sys.Fs } {
+    if !a.save() { return false }
+    let body = try { read_note(a.prefs.root, path)? } catch {
+        emerald.core.Fail { message, .. } => {
+            a.error = "Cannot open ${path}. ${message}"
+            return false
+        }
+    }
+    a.active_query = .None
+    a.active_image = .None
+    if record && !a.prefs.current.is_empty() && path != a.prefs.current {
+        a.back.push(a.prefs.current.clone())
+        a.forward = []
+    }
+    let expand = !a.idx.has(path)
+    if expand || a.text_of(path) != body { a.idx.insert(path, body) }
+    if path != a.prefs.current || a.original != body { a.load(path, body) } else { a.graph = false }
+    if a.show_folder(path) { expand = true }
+    if expand { a.rebuild() } else { a.connections() }
+    true
+}
+
+/// Expands the folders around a path. Returns whether one was collapsed.
+fn App.show_folder(mut a: App, path: str) -> bool {
+    let expand = false
+    let dir = emerald.core.folder(path).to_owned()
+    while !dir.is_empty() {
+        if emerald.core.contains_path(a.prefs.collapsed, dir) {
+            emerald.core.remove_path(mut a.prefs.collapsed, dir)
+            expand = true
+        }
+        dir = emerald.core.folder(dir).to_owned()
+    }
+    expand
+}
+
+/// Leaves a query or an image. Returns whether one was open.
+fn App.leave_view(mut a: App) -> bool {
+    let had = a.active_query.is_some() || a.active_image.is_some()
+    a.active_query = .None
+    a.active_image = .None
+    had
+}
+
+fn App.history(mut a: App, forward: bool) needs { std.sys.Fs } {
+    if a.leave_view() { return }
+    if a.graph {
+        a.toggle_graph()
+        return
+    }
+    let old = a.prefs.current.clone()
+    let n = if forward { a.forward.len() } else { a.back.len() }
+    if n == 0 { return }
+    let path = if forward { a.forward[n - 1].clone() } else { a.back[n - 1].clone() }
+    if !a.open(path, false) { return }
+    if forward {
+        a.forward.truncate(n - 1)
+        a.back.push(old)
+    } else {
+        a.back.truncate(n - 1)
+        a.forward.push(old)
+    }
+}
+
+fn App.toggle_graph(mut a: App) needs { std.sys.Fs } {
+    if a.idx.notes.is_empty() || !a.save() { return }
+    let _ = a.leave_view()
+    a.graph = !a.graph
+    a.connections()
+}
+
+fn App.favorite(mut a: App) {
+    let key = a.prefs.current.clone()
+    if key.is_empty() { return }
+    if emerald.core.contains_path(a.prefs.favorites, key) { emerald.core.remove_path(mut a.prefs.favorites, key) } else { emerald.core.add_path(mut a.prefs.favorites, key) }
+}
+
+/// Asks for another vault and opens it.
+fn App.pick(mut a: App) needs { Mac, std.sys.Fs } {
+    if !a.save() { return }
+    let root = choose_folder() ?? return
+    if root == a.prefs.root {
+        a.refresh()
+        return
+    }
+    a.persist()
+    a.prefs = Prefs { root }
+    a.theme_changed = true
+    let _ = a.leave_view()
+    a.parked = []
+    a.clear_note()
+    a.back = []
+    a.forward = []
+    a.idx = emerald.core.Index {}
+    a.rebuild()
+    a.error = ""
+    a.refresh()
+}
+
+fn local_time(format: str) -> str needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    let at = (try std.time.local(now)).ok() ?? std.time.utc(now)
+    std.time.format_civil(at, format)
+}
+
+/// Opens the note of today, or creates it.
+fn App.daily(mut a: App) needs { Mac, std.sys.Fs, std.sys.Clock } {
+    let path = local_time("Journal/%Y-%m-%d.md")
+    if std.sys.Fs.exists("${a.prefs.root}/${path}") ?? false {
+        let _ = a.open(path, true)
+        return
+    }
+    a.prompt(.New, path)
+    if a.submit() { a.dialog = .None }
+}
+
+fn App.follow(mut a: App, link: str) needs { Mac, std.sys.Fs } {
+    if link.starts_with("https://") || link.starts_with("http://") {
+        let _ = Mac.open(std.bytes.of_str(link))
+        return
+    }
+    if link.starts_with("#") && !link.starts_with("#^") {
+        a.prompt(.Search, link)
+        return
+    }
+    let target = emerald.core.unescape(emerald.core.wiki_target(link).to_owned())
+    if !target.is_empty() {
+        let found: Option<str> = if a.idx.resolve(a.prefs.current, target) is .Some(p) { .Some(p.to_owned()) } else { .None }
+        let path = found ?? {
+            a.prompt(.New, target)
+            return
+        }
+        if path != a.prefs.current && !a.open(path, true) { return }
+    }
+    let name = (emerald.core.cut(link, "|") ?? (link[..], link[..0])).0.to_owned()
+    let parts = emerald.core.cut(name, "#") ?? return
+    let fragment = parts.1.to_owned()
+    if a.editor.source.is_some() { a.editor.toggle_source() }
+    if a.editor.doc.anchor(fragment) is .Some(i) { a.editor.jump_to(i) } else { a.error = "Could not find ${fragment} in this note." }
+}
+
+fn App.open_image(mut a: App, path: str) needs { std.sys.Fs } {
+    if !a.save() { return }
+    a.graph = false
+    a.active_query = .None
+    a.active_image = .Some((path.clone(), .None))
+}
+
+/// Takes the open image from the loaded pictures, or asks for it.
+fn App.poll_image(mut a: App) {
+    let path = if a.active_image is .Some(open) { if open.1.is_some() { return } else { open.0.clone() } } else { return }
+    let loaded = a.pictures.get(path) ?? {
+        a.pictures.load(path)
+        return
+    }
+    if loaded is .Failed { message } {
+        a.error = "Cannot open ${path}. ${message}"
+        // Read it again on the next try.
+        a.pictures.forget(path)
+        a.active_image = .None
+    } else {
+        a.active_image = .Some((path, .Some(loaded)))
+    }
+}
+
+/// Whether anything still shows this image. The others are released.
+pub fn App.holds(a: App, image: ui.ImageId) -> bool {
+    if a.pictures.holds(image) || a.live.holds(image) || a.editor.holds(image) { return true }
+    if a.active_image is .Some(open) { shows(open.1.clone(), image) } else { false }
+}
+
+/// Saves after a pause in typing, and at once when the window loses the focus.
+pub fn App.settle(mut a: App, focused: bool) -> Option<f64> needs { std.sys.Fs } {
+    if a.editor.changed {
+        a.editor.changed = false
+        a.dirty = .Some(a.now)
+        a.failed = false
+    }
+    let since = a.dirty ?? return .None
+    if a.failed { return .None }
+    let due = since + 0.33
+    if focused && a.now < due { return .Some(due) }
+    let _ = a.save()
+    .None
+}
+
+/// Saves before the app quits. Returns false when the note cannot be saved.
+pub fn App.finish(mut a: App) -> bool needs { std.sys.Fs } {
+    a.commit_cell()
+    let saved = a.save()
+    a.persist()
+    saved
+}
+
+/// Keeps the text of a note that cannot be saved.
+pub fn App.rescue(mut a: App) needs { std.sys.Fs, std.sys.Clock } {
+    if a.save() { return }
+    let name = "${local_time("Recovered-%Y%m%d-%H%M%S")}-${std.sys.Clock.now() % 1000000000}.md"
+    let _ = (try std.sys.Fs.make_dir_all(a.config)).is_ok()
+    let _ = (try emerald.core.create(a.config, name, std.bytes.of_str(a.editor.markdown()))).is_ok()
+}
+
+test "settings of the first Mac app still load" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/c")?
+        std.sys.Fs.write("/c/prefs.json", b"{\"root\":\"/v\",\"current\":\"A.md\",\"tabs\":[\"A.md\"],\"folds\":{\"A.md\":[[1,18446744073709551615]]},\"light\":true}".to_vec())?
+        let prefs = load_prefs("/c")
+        assert prefs.root == "/v"
+        assert prefs.tabs.len() == 1
+        assert prefs.light == .Some(true)
+    }
+}

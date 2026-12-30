@@ -7,6 +7,8 @@ struct MarkdownEditor: UIViewRepresentable {
     @Binding var focused: Bool
     let tools: EditorTools
     let source: Bool
+    let liveVersion: Int
+    let pickLive: (LiveProvider) -> Void
     let inspect: (PlacedBlock) -> Void
     let follow: (String) -> Void
     let imageFile: (String) -> String?
@@ -23,6 +25,9 @@ struct MarkdownEditor: UIViewRepresentable {
 
     func updateUIView(_ view: UITextView, context: Context) {
         let changed = context.coordinator.parent?.source != source
+        if context.coordinator.parent?.liveVersion != liveVersion {
+            context.coordinator.resetLive()
+        }
         context.coordinator.parent = self
         if changed { context.coordinator.restyle() }
         if view.text != text { context.coordinator.load(text) }
@@ -58,6 +63,26 @@ final class EditorCoordinator: NSObject, UITextViewDelegate, UIGestureRecognizer
     private var loading: Set<String> = []
     private var tables: [String: UIImage] = [:]
 
+    private var entries: [String: LiveEntry] = [:]
+    private var cards: [LiveReference: UIImage] = [:]
+
+    func resetLive() {
+        entries.removeAll()
+        restyle()
+    }
+
+    func entry(for ref: LiveReference) -> LiveEntry {
+        if let entry = entries[ref.cacheKey] { return entry }
+        let entry = LiveEntry()
+        entries[ref.cacheKey] = entry
+        entry.changed = { [weak self] in
+            guard let self else { return }
+            cards = cards.filter { $0.key.cacheKey != ref.cacheKey }
+            update()
+        }
+        return entry
+    }
+
     private enum Target {
         case attachment(PlacedBlock)
         case task(PlacedBlock)
@@ -73,6 +98,10 @@ final class EditorCoordinator: NSObject, UITextViewDelegate, UIGestureRecognizer
         storage.addLayoutManager(layout)
         view = EditorTextView(frame: .zero, textContainer: container)
         super.init()
+        layout.showLive = { [weak self] ref in
+            guard let self else { return }
+            LiveStore.shared.load(ref, into: entry(for: ref))
+        }
         view.delegate = self
         view.smartDashesType = .no
         view.smartQuotesType = .no
@@ -109,6 +138,7 @@ final class EditorCoordinator: NSObject, UITextViewDelegate, UIGestureRecognizer
     func restyle() {
         layout.blocks = []
         tables = [:]
+        cards.removeAll()
         update()
     }
 
@@ -137,13 +167,22 @@ final class EditorCoordinator: NSObject, UITextViewDelegate, UIGestureRecognizer
                 start: start
             )
             switch block.kind {
-            case .image, .table: placed.active = false
+            case .live, .image, .table: placed.active = false
             default: break
             }
             if !placed.active { placed.picture = picture(for: placed) }
             return placed
         }
         // Only the blocks between the unchanged ones at both ends need work.
+        if !entries.isEmpty {
+            let references = Set(new.compactMap { placed -> LiveReference? in
+                if case .live(let ref) = placed.block.kind { return ref }
+                return nil
+            })
+            let keys = Set(references.map(\.cacheKey))
+            entries = entries.filter { keys.contains($0.key) }
+            cards = cards.filter { references.contains($0.key) }
+        }
         let old = layout.blocks
         let common = min(old.count, new.count)
         var head = 0
@@ -248,6 +287,11 @@ final class EditorCoordinator: NSObject, UITextViewDelegate, UIGestureRecognizer
         let width = view.textContainer.size.width
         guard width > 0 else { return nil }
         switch placed.block.kind {
+        case .live(let ref):
+            if let picture = cards[ref] { return picture }
+            let image = LiveCard(ref: ref, entry: entry(for: ref)).render(width: width, traits: view.traitCollection)
+            cards[ref] = image
+            return image
         case .table(let rows):
             if let image = tables[placed.text] { return image }
             let image = drawTable(rows, width: width, traits: view.traitCollection)
@@ -318,7 +362,7 @@ final class EditorCoordinator: NSObject, UITextViewDelegate, UIGestureRecognizer
     func format(_ marker: String) {
         guard let block = block(at: view.selectedRange.location) else { return }
         switch block.block.kind {
-        case .image, .table, .code, .properties, .divider: return
+        case .live, .image, .table, .code, .properties, .divider: return
         default: break
         }
         let prefix = String(block.text.prefix { $0 == " " || $0 == "\t" }) + marker
@@ -368,8 +412,34 @@ final class EditorCoordinator: NSObject, UITextViewDelegate, UIGestureRecognizer
     }
 
     func textView(_ textView: UITextView, shouldChangeTextIn range: NSRange, replacementText text: String) -> Bool {
+        guard parent?.source != true else { return true }
+        // Treat each hidden reference as one attachment, including when pasting or
+        // deleting the newline separating it from ordinary text.
+        if !entries.isEmpty {
+            for item in blocks {
+                guard case .live = item.block.kind else { continue }
+                let end = NSMaxRange(item.range)
+                if range.location > item.start && range.location < end ||
+                    NSMaxRange(range) > item.start && NSMaxRange(range) < end { return false }
+                if range.location == end && !text.hasPrefix("\n") {
+                    if !text.isEmpty { replace(range, with: "\n" + text) }
+                    return false
+                }
+                if NSMaxRange(range) == item.start && !text.hasSuffix("\n") {
+                    if !text.isEmpty { replace(range, with: text + "\n") }
+                    return false
+                }
+            }
+        }
         guard text == "\n", let placed = block(at: range.location) else { return true }
         if range.length == 0, range.location == NSMaxRange(placed.range), placed.text.hasPrefix("/") {
+            let command = placed.text.lowercased()
+            let providers: [String: LiveProvider] = ["/": .imdb, "/live": .imdb, "/imdb": .imdb,
+                                                     "/fide": .fide, "/chess": .results, "/chess-results": .results]
+            if let provider = providers[command] {
+                parent?.pickLive(provider)
+                return false
+            }
             let commands = [
                 "/h1": "# ", "/h2": "## ", "/h3": "### ", "/task": "- [ ] ", "/bullet": "- ",
                 "/number": "1. ", "/quote": "> ", "/divider": "---\n", "/code": Self.fence,

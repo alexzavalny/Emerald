@@ -1,0 +1,633 @@
+/// A small immediate-mode layer. Each frame runs the interface once for the newest event, then
+/// draws the shapes that the last run left behind.
+namespace emerald
+
+pub enum Event {
+    None,
+    Move,
+    Down { button: ui.Button, clicks: u32 },
+    Up { button: ui.Button },
+    Leave,
+    Wheel { dx: f32, dy: f32 },
+    /// Two fingers on the trackpad: how much larger things should get.
+    Pinch(f32),
+    Key { key: ui.KeyIn, mods: ui.Mods },
+    Text(str),
+    Compose { text: str, caret: u64 },
+}
+
+pub struct Input { pub event: Event, pub x: f32 = 0.0, pub y: f32 = 0.0, pub mods: ui.Mods = ui.Mods {} }
+
+@derive(Copy)
+struct Stroke { a: (f32, f32), b: (f32, f32), width: f32, color: ui.Color }
+
+enum Shape {
+    Fill { at: ui.Rect, color: ui.Color, radius: f32, edge: f32, edge_color: ui.Color },
+    /// `cuts` holds where later pieces of the text start: a byte and its x.
+    Text { at: ui.Rect, text: str, face: Face, color: ui.Color, cuts: Vec<(u64, f32)> },
+    Stroke(Stroke),
+    Triangle { a: (f32, f32), b: (f32, f32), c: (f32, f32), color: ui.Color },
+    /// A picture of size `whole` seen through `at`.
+    Picture { at: ui.Rect, whole: ui.Rect, image: ui.ImageId, radius: f32 },
+}
+
+struct Mark { clip: ui.Rect, shape: Shape }
+
+/// One sheet of the interface. Later layers cover earlier ones.
+struct Layer {
+    rect: ui.Rect,
+    /// A floating card behind the marks.
+    card: bool,
+    /// Blocks everything below it.
+    modal: bool,
+    marks: Vec<Mark>,
+}
+
+@derive(Copy)
+struct Hit { id: u64, rect: ui.Rect, layer: u64, click: bool, drag: bool }
+
+struct Name { id: u64, rect: ui.Rect, layer: u64, label: str }
+
+/// What the pointer did to one area.
+@derive(Copy)
+pub struct Response {
+    pub id: u64 = 0,
+    pub rect: ui.Rect = ui.Rect.zero(),
+    pub hovered: bool = false,
+    pub down: bool = false,
+    pub pressed: bool = false,
+    pub clicked: bool = false,
+    pub double: bool = false,
+    pub secondary: bool = false,
+    pub middle: bool = false,
+    pub drag_started: bool = false,
+    pub dragged: bool = false,
+    pub drag_stopped: bool = false,
+    pub dx: f32 = 0.0,
+    pub dy: f32 = 0.0,
+}
+
+@derive(Copy)
+struct Glide { from: f32, to: f32, start: f64 }
+
+@derive(Copy, Eq)
+pub enum Cursor { Arrow, Hand, Text, Columns, Grab }
+
+pub struct Gui {
+    pub c: Palette = Palette.new(false),
+    pub size: ui.Size = ui.Size.new(1280.0, 820.0),
+    /// Seconds since the app started.
+    pub now: f64 = 0.0,
+    pub active_window: bool = true,
+    pub still: bool = false,
+    pub event: Event = .None,
+    pub mods: ui.Mods = ui.Mods {},
+    pub x: f32 = -1.0,
+    pub y: f32 = -1.0,
+    px: f32 = -1.0,
+    py: f32 = -1.0,
+    press_x: f32 = 0.0,
+    press_y: f32 = 0.0,
+    clicks: u32 = 0,
+    button_down: bool = false,
+    moved_far: bool = false,
+    click_at: u64 = 0,
+    drag_at: u64 = 0,
+    held_click: u64 = 0,
+    held_drag: u64 = 0,
+    top: u64 = 0,
+    hits: Vec<Hit> = [],
+    names: Vec<Name> = [],
+    last_hits: Vec<Hit> = [],
+    layers: Vec<Layer> = [],
+    last_layers: Vec<(ui.Rect, bool)> = [],
+    layer: u64 = 0,
+    clip: ui.Rect = ui.Rect.zero(),
+    scrolls: Map<u64, f32> = Map.new<u64, f32>(),
+    glides: Map<u64, Glide> = Map.new<u64, Glide>(),
+    galleys: Map<u64, (Galley, u64)> = Map.new<u64, (Galley, u64)>(),
+    widths: Map<u64, f32> = Map.new<u64, f32>(),
+    /// Scroll areas that show their bar.
+    barred: Set<u64> = Set.new<u64>(),
+    cuts: Map<u64, Vec<(u64, f32)>> = Map.new<u64, Vec<(u64, f32)>>(),
+    frame: u64 = 0,
+    pub focus: u64 = 0,
+    pub edit: EditState = EditState {},
+    /// Where the caret was drawn, for input methods.
+    pub caret: Option<ui.Rect> = .None,
+    pub cursor: Cursor = .Arrow,
+    tip: str = "",
+    tip_id: u64 = 0,
+    tip_since: f64 = 0.0,
+    /// The open popup and its corner. A press that shuts one must not open it again on release.
+    open: u64 = 0,
+    open_x: f32 = 0.0,
+    open_y: f32 = 0.0,
+    shut: u64 = 0,
+    /// An area for the scroll view around it to bring into sight, or to its top.
+    reveal: Option<(ui.Rect, bool)> = .None,
+    /// A dialog covers the window.
+    pub blocked: bool = false,
+    /// The layout changed, so this run must not reach the screen.
+    pub redo: bool = false,
+    /// The interface needs another frame now, or at a moment.
+    pub again: bool = false,
+    pub wake_at: f64 = 0.0,
+    /// The event was taken by a widget.
+    pub used: bool = false,
+    /// Stands in for the clipboard in tests.
+    board: Option<str> = .None,
+}
+
+pub fn id(name: str, n: u64 = 0) -> u64 { std.hash.wyhash(name, n) | 1 }
+
+pub fn sub(parent: u64, n: u64) -> u64 { std.hash.mix64(parent ^ (n + 0x9e3779b9)) | 1 }
+
+pub fn inset(r: ui.Rect, dx: f32, dy: f32) -> ui.Rect { ui.Rect.new(r.x + dx, r.y + dy, std.num.max(r.w - dx * 2.0, 0.0), std.num.max(r.h - dy * 2.0, 0.0)) }
+pub fn mid(r: ui.Rect) -> (f32, f32) { (r.x + r.w / 2.0, r.y + r.h / 2.0) }
+pub fn around(x: f32, y: f32, w: f32, h: f32) -> ui.Rect { ui.Rect.new(x - w / 2.0, y - h / 2.0, w, h) }
+pub fn holds(r: ui.Rect, x: f32, y: f32) -> bool { x >= r.x && x < r.right() && y >= r.y && y < r.bottom() }
+
+pub fn overlap(a: ui.Rect, b: ui.Rect) -> ui.Rect {
+    let x = std.num.max(a.x, b.x)
+    let y = std.num.max(a.y, b.y)
+    ui.Rect.new(x, y, std.num.max(std.num.min(a.right(), b.right()) - x, 0.0), std.num.max(std.num.min(a.bottom(), b.bottom()) - y, 0.0))
+}
+
+fn touch(a: ui.Rect, b: ui.Rect) -> bool { a.x < b.right() && b.x < a.right() && a.y < b.bottom() && b.y < a.bottom() }
+
+pub fn fade(c: ui.Color, k: f32) -> ui.Color { c.scale_alpha(k) }
+
+/// `c` with opacity `k` over `base`, mixed as the Rust app does: `pkg/ui` mixes in linear light.
+fn over(base: ui.Color, c: ui.Color, k: f32) -> ui.Color {
+    let part = [(c.r, base.r), (c.g, base.g), (c.b, base.b)]
+    let out: [f32; 3] = [0.0, 0.0, 0.0]
+    for i in 0..3u64 {
+        let mixed = to_linear(from_linear(part[i].0) * k + from_linear(part[i].1) * (1.0 - k))
+        out[i] = std.num.max((mixed - part[i].1 * (1.0 - k)) / k, 0.0)
+    }
+    ui.Color { r: out[0], g: out[1], b: out[2], a: k }
+}
+
+fn to_linear(v: f32) -> f32 { if v <= 0.04045 { v / 12.92 } else { (((v + 0.055) / 1.055).ln() * 2.4).exp() } }
+
+fn from_linear(v: f32) -> f32 { if v <= 0.0031308 { v * 12.92 } else { 1.055 * (v.ln() / 2.4).exp() - 0.055 } }
+
+/// Starts a run of the interface for one event.
+pub fn Gui.begin(mut g: Gui, move input: Input, now: f64) {
+    g.now = now
+    g.frame += 1
+    g.used = false
+    g.again = false
+    g.redo = false
+    g.reveal = .None
+    g.wake_at = 0.0
+    g.caret = .None
+    g.cursor = .Arrow
+    g.tip = ""
+    g.mods = input.mods
+    g.px = g.x
+    g.py = g.y
+    match input.event {
+        .Move | .Down { .. } | .Up { .. } | .Wheel { .. } | .Pinch(_) => {
+            g.x = input.x
+            g.y = input.y
+        }
+        .Leave => {
+            g.x = -1.0
+            g.y = -1.0
+        }
+        .None | .Key { .. } | .Text(_) | .Compose { .. } => {}
+    }
+    g.last_hits = std.mem.replace(mut g.hits, [])
+    g.last_layers = [(l.rect, l.modal) for l in g.layers]
+    g.blocked = false
+    for i in 1..g.last_layers.len() { if g.last_layers[i].1 { g.blocked = true } }
+    g.layers = [Layer { rect: ui.Rect.new(0.0, 0.0, g.size.w, g.size.h), card: false, modal: true, marks: [] }]
+    g.names = []
+    g.layer = 0
+    g.clip = g.layers[0].rect
+    g.find_hot()
+    if input.event is .Down { clicks, .. } {
+        g.clicks = clicks
+        g.shut = 0
+        g.button_down = true
+        g.moved_far = false
+        g.press_x = g.x
+        g.press_y = g.y
+        g.held_click = g.click_at
+        g.held_drag = g.drag_at
+    }
+    if (g.x - g.press_x).abs() + (g.y - g.press_y).abs() > 6.0 { g.moved_far = true }
+    g.event = input.event
+}
+
+/// Ends the run. Things held by the pointer are let go only now, so every widget saw the release.
+pub fn Gui.end(mut g: Gui) {
+    if g.event is .Up { .. } {
+        g.button_down = false
+        g.held_click = 0
+        g.held_drag = 0
+    }
+    g.event = .None
+    if g.galleys.len() > 1500 || g.frame % 600 == 0 {
+        let old = g.frame
+        g.galleys.retain { _, e => old - e.1 < 300 }
+        if g.widths.len() > 4000 { g.widths.clear() }
+        if g.cuts.len() > 4000 { g.cuts.clear() }
+    }
+}
+
+fn Gui.find_hot(mut g: Gui) {
+    g.top = 0
+    let i = g.last_layers.len()
+    while i > 0 {
+        i -= 1
+        if g.last_layers[i].1 || holds(g.last_layers[i].0, g.x, g.y) {
+            g.top = i
+            break
+        }
+    }
+    g.click_at = 0
+    g.drag_at = 0
+    for h in g.last_hits {
+        if h.layer != g.top || !holds(h.rect, g.x, g.y) { continue }
+        if h.click { g.click_at = h.id }
+        if h.drag { g.drag_at = h.id }
+    }
+}
+
+fn Gui.sense(mut g: Gui, id: u64, rect: ui.Rect, click: bool, drag: bool) -> Response {
+    let seen = overlap(rect, g.clip)
+    g.hits.push(Hit { id, rect: seen, layer: g.layer, click, drag })
+    let over = (click && g.click_at == id) || (drag && g.drag_at == id)
+    // While something is held, nothing else reacts.
+    let free = !g.button_down || g.held_click == id || g.held_drag == id
+    let r = Response { id, rect, hovered: over && free }
+    let mine = (click && g.held_click == id) || (drag && g.held_drag == id)
+    if !mine && !over { return r }
+    r.down = mine && g.button_down
+    let left = true
+    match g.event {
+        .Down { button, .. } => {
+            left = button is .Left
+            r.pressed = mine && left
+        }
+        .Up { button } => {
+            left = button is .Left
+            if mine && click && over {
+                if left { r.clicked = !drag || !g.moved_far } else if button is .Middle { r.middle = true } else { r.secondary = true }
+                r.double = r.clicked && g.clicks == 2
+            }
+            r.drag_stopped = g.held_drag == id && g.moved_far
+        }
+        .Move => {
+            if g.held_drag == id && g.moved_far {
+                r.dragged = true
+                r.dx = g.x - g.px
+                r.dy = g.y - g.py
+            }
+        }
+        .None | .Leave | .Wheel { .. } | .Pinch(_) | .Key { .. } | .Text(_) | .Compose { .. } => {}
+    }
+    if g.held_drag == id && g.moved_far { r.dragged = true }
+    r
+}
+
+/// An area that shows the pointing hand and can be clicked.
+pub fn Gui.click(mut g: Gui, id: u64, rect: ui.Rect) -> Response {
+    let r = g.sense(id, rect, true, false)
+    if r.hovered { g.cursor = .Hand }
+    r
+}
+
+pub fn Gui.click_and_drag(mut g: Gui, id: u64, rect: ui.Rect) -> Response { g.sense(id, rect, true, true) }
+
+pub fn Gui.drag(mut g: Gui, id: u64, rect: ui.Rect) -> Response { g.sense(id, rect, false, true) }
+
+/// Whether the pointer is over the area and nothing above covers it.
+pub fn Gui.over(g: Gui, rect: ui.Rect) -> bool { g.top == g.layer && holds(overlap(rect, g.clip), g.x, g.y) }
+
+/// Takes a key press, so nothing after this sees it.
+pub fn Gui.key(mut g: Gui, want: ui.KeyIn, mods: ui.Mods) -> bool {
+    if g.used { return false }
+    let hit = if g.event is .Key { key, mods: held } { same_key(key, want) && held == mods } else { false }
+    if hit { g.used = true }
+    hit
+}
+
+fn same_key(a: ui.KeyIn, b: ui.KeyIn) -> bool {
+    if a == b { return true }
+    // Letters compare without case, so Shift needs no second binding.
+    match (a, b) {
+        (.Char { ch: x }, .Char { ch: y }) => std.text.lower_char(std.text.Char(x)) == std.text.lower_char(std.text.Char(y))
+        _ => false
+    }
+}
+
+pub fn letter(c: u32) -> ui.KeyIn { .Char { ch: c } }
+pub const CMD: ui.Mods = ui.Mods { cmd: true }
+pub const NONE: ui.Mods = ui.Mods {}
+
+pub fn Gui.cmd(mut g: Gui, c: u32) -> bool { g.key(letter(c), CMD) }
+
+/// Moves from 0 to 1 as `open` turns true, and back.
+pub fn Gui.glide(mut g: Gui, id: u64, open: bool, seconds: f64) -> f32 {
+    let to: f32 = if open { 1.0 } else { 0.0 }
+    let was = g.glides.get_cloned(id) ?? Glide { from: to, to, start: -10.0 }
+    let at = Glide.at(was, g.now, seconds)
+    if g.still || was.start < 0.0 && was.to == to {
+        g.glides.insert(id, Glide { from: to, to, start: -10.0 })
+        return to
+    }
+    if was.to != to { g.glides.insert(id, Glide { from: at, to, start: g.now }) }
+    if at != to || was.to != to { g.again = true }
+    at
+}
+
+fn Glide.at(a: Glide, now: f64, seconds: f64) -> f32 {
+    let t = std.num.clamp((now - a.start) / seconds, 0.0, 1.0).to_f32()
+    let back = 1.0 - t
+    a.from + (a.to - a.from) * (1.0 - back * back * back)
+}
+
+/// Asks for a frame at a moment.
+pub fn Gui.wake(mut g: Gui, at: f64) { if g.wake_at == 0.0 || at < g.wake_at { g.wake_at = at } }
+
+/// Runs `body` with a tighter clip.
+pub fn Gui.clipped(mut g: Gui, rect: ui.Rect, body: |mut Gui| -> ()) {
+    let was = g.clip
+    g.clip = overlap(was, rect)
+    body(mut g)
+    g.clip = was
+}
+
+/// Draws a floating card above everything so far.
+pub fn Gui.popup(mut g: Gui, rect: ui.Rect, body: |mut Gui| -> ()) { g.over_layer(rect, true, false, body) }
+
+/// Dims the window and draws a card that takes all input.
+pub fn Gui.modal(mut g: Gui, rect: ui.Rect, body: |mut Gui| -> ()) { g.over_layer(rect, true, true, body) }
+
+fn Gui.over_layer(mut g: Gui, rect: ui.Rect, card: bool, modal: bool, body: |mut Gui| -> ()) {
+    let was = g.layer
+    let clip = g.clip
+    g.layers.push(Layer { rect, card, modal, marks: [] })
+    g.layer = g.layers.len() - 1
+    g.clip = ui.Rect.new(0.0, 0.0, g.size.w, g.size.h)
+    if modal { g.fill(g.clip, ui.Color.srgb(0u8, 0u8, 0u8, 0.39), 0.0) }
+    if card { g.boxed(rect, g.c.surface, 10.0, 1.0, g.c.shade(0x3a4048, 0xcfd5dc)) }
+    body(mut g)
+    g.layer = was
+    g.clip = clip
+}
+
+pub fn Gui.is_open(g: Gui, id: u64) -> bool { g.open == id }
+
+pub fn Gui.close(mut g: Gui) { g.open = 0 }
+
+/// Opens the popup `id` with its corner at `x`, `y`, or closes it.
+pub fn Gui.toggle(mut g: Gui, id: u64, x: f32, y: f32) {
+    if g.open == id {
+        g.open = 0
+    } else if g.shut != id {
+        g.open = id
+        g.open_x = x
+        g.open_y = y
+    }
+}
+
+/// Draws the popup `id` while it is open, kept inside the window. `body` gets its content area.
+pub fn Gui.dropdown(mut g: Gui, id: u64, w: f32, h: f32, pad: f32, body: |mut Gui, ui.Rect| -> ()) {
+    if g.open != id { return }
+    let left = std.num.clamp(g.open_x, 4.0, std.num.max(g.size.w - w - pad * 2.0 - 4.0, 4.0))
+    let top = std.num.clamp(g.open_y, 4.0, std.num.max(g.size.h - h - pad * 2.0 - 4.0, 4.0))
+    let rect = ui.Rect.new(left, top, w + pad * 2.0, h + pad * 2.0)
+    if g.dismisses(rect) {
+        if g.event is .Key { .. } { g.used = true } else { g.shut = id }
+        g.open = 0
+        return
+    }
+    g.popup(rect) { mut g => body(mut g, inset(rect, pad, pad)) }
+}
+
+/// A dialog in the middle of the window. `body` returns the bottom of its content. Returns whether
+/// Escape or a press outside closes it.
+pub fn Gui.dialog(mut g: Gui, id: u64, w: f32, pad: f32, body: |mut Gui, ui.Rect| -> f32) -> bool {
+    let key = sub(id, 77)
+    let h = g.scrolls.get_cloned(key) ?? 0.0
+    let rect = ui.Rect.new(((g.size.w - w) / 2.0 - pad).round(), std.num.max((g.size.h - h) / 2.0 - pad, 6.0).round(), w + pad * 2.0, h + pad * 2.0)
+    let closes = false
+    g.modal(rect) { mut g =>
+        let inside = inset(rect, pad, pad)
+        let now = body(mut g, inside) - inside.y
+        if (now - h).abs() > 0.5 {
+            g.scrolls.insert(key, now)
+            g.redo = true
+        }
+        closes = g.top == g.layer && g.dismisses(rect)
+    }
+    closes
+}
+
+/// Scrolls the view around `rect` until it shows, or puts it at the top.
+pub fn Gui.show(mut g: Gui, rect: ui.Rect, top: bool) { g.reveal = .Some((rect, top)) }
+
+/// Whether the press or key that is happening should close a popup with this area.
+pub fn Gui.dismisses(g: Gui, rect: ui.Rect) -> bool {
+    match g.event {
+        .Down { .. } => !holds(rect, g.x, g.y)
+        .Key { key, .. } => !g.used && key is .Escape
+        .None | .Move | .Up { .. } | .Leave | .Wheel { .. } | .Pinch(_) | .Text(_) | .Compose { .. } => false
+    }
+}
+
+// Drawing
+
+fn Gui.mark(mut g: Gui, move shape: Shape) {
+    if g.clip.w <= 0.0 || g.clip.h <= 0.0 { return }
+    let clip = g.clip
+    let at = g.layer
+    g.layers[at].marks.push(Mark { clip, shape })
+}
+
+fn Gui.visible(g: Gui, r: ui.Rect) -> bool { touch(r, g.clip) }
+
+pub fn Gui.boxed(mut g: Gui, at: ui.Rect, color: ui.Color, radius: f32, edge: f32, edge_color: ui.Color) {
+    if at.w > 0.0 && at.h > 0.0 && g.visible(at) { g.mark(.Fill { at, color, radius, edge, edge_color }) }
+}
+
+pub fn Gui.fill(mut g: Gui, at: ui.Rect, color: ui.Color, radius: f32) { g.boxed(at, color, radius, 0.0, ui.Color.clear()) }
+
+pub fn Gui.outline(mut g: Gui, at: ui.Rect, color: ui.Color, radius: f32, width: f32) { g.boxed(at, ui.Color.clear(), radius, width, color) }
+
+pub fn Gui.dot(mut g: Gui, x: f32, y: f32, r: f32, color: ui.Color) { g.fill(around(x, y, r * 2.0, r * 2.0), color, r) }
+
+pub fn Gui.ring(mut g: Gui, x: f32, y: f32, r: f32, width: f32, color: ui.Color) { g.outline(around(x, y, r * 2.0 + width, r * 2.0 + width), color, r + width / 2.0, width) }
+
+pub fn Gui.stroke(mut g: Gui, a: (f32, f32), b: (f32, f32), width: f32, color: ui.Color) {
+    if a.1 == b.1 || a.0 == b.0 {
+        let half = width / 2.0
+        let x = std.num.min(a.0, b.0)
+        let y = std.num.min(a.1, b.1)
+        g.fill(if a.1 == b.1 { ui.Rect.new(x, y - half, (a.0 - b.0).abs(), width) } else { ui.Rect.new(x - half, y, width, (a.1 - b.1).abs()) }, color, 0.0)
+        return
+    }
+    g.mark(.Stroke(Stroke { a, b, width, color }))
+}
+
+/// A line with round ends, for joints.
+fn Gui.pen(mut g: Gui, a: (f32, f32), b: (f32, f32), width: f32, color: ui.Color) { g.mark(.Stroke(Stroke { a, b, width, color })) }
+
+fn Gui.triangle(mut g: Gui, a: (f32, f32), b: (f32, f32), c: (f32, f32), color: ui.Color) { g.mark(.Triangle { a, b, c, color }) }
+
+pub fn Gui.line(mut g: Gui, a: (f32, f32), b: (f32, f32), color: ui.Color) { g.stroke(a, b, 1.0, color) }
+
+pub fn Gui.picture(mut g: Gui, at: ui.Rect, image: ui.ImageId, radius: f32) { g.cropped(at, at, image, radius) }
+
+/// Draws the part of a picture of size `whole` that shows through `at`.
+pub fn Gui.cropped(mut g: Gui, at: ui.Rect, whole: ui.Rect, image: ui.ImageId, radius: f32) { if g.visible(at) { g.mark(.Picture { at, whole, image, radius }) } }
+
+/// A place in the drawing order for a panel whose size is known only later.
+fn Gui.hold(g: Gui) -> u64 { g.layers[g.layer].marks.len() }
+
+fn Gui.fill_held(mut g: Gui, slot: u64, at: ui.Rect, color: ui.Color, radius: f32) {
+    if !g.visible(at) { return }
+    let clip = g.clip
+    let layer = g.layer
+    g.layers[layer].marks.insert(slot, Mark { clip, shape: .Fill { at, color, radius, edge: 0.0, edge_color: color } }) ?? ()
+}
+
+/// The width of one line of text.
+pub fn Gui.width(mut g: Gui, text: str, face: Face) -> f32 needs { Mac } {
+    let key = std.hash.wyhash(text, (face.size * 64.0).to_u64() * 256 + face.slot.to_u64())
+    if g.widths.get_cloned(key) is .Some(w) { return w }
+    let xs = offsets(text, face)
+    let w = xs[text.len()]
+    g.widths.insert(key, w)
+    w
+}
+
+fn Gui.cuts_of(mut g: Gui, text: str, face: Face) -> Vec<(u64, f32)> needs { Mac } {
+    let key = std.hash.wyhash(text, (face.size * 64.0).to_u64() * 256 + face.slot.to_u64())
+    if g.cuts.get_cloned(key) is .Some(found) { return found }
+    let found = cuts(text, face)
+    g.cuts.insert(key, found.clone())
+    found
+}
+
+/// The height of one line of text.
+pub fn Gui.tall(mut g: Gui, face: Face) -> f32 needs { Mac } {
+    let key = std.hash.mix64((face.size * 64.0).to_u64() * 256 + face.slot.to_u64())
+    if g.widths.get_cloned(key) is .Some(h) { return h }
+    let h = Mac.text_height(face.slot.to_u32(), face.size)
+    g.widths.insert(key, h)
+    h
+}
+
+fn Gui.put(mut g: Gui, x: f32, cy: f32, w: f32, text: str, face: Face, color: ui.Color) needs { Mac } {
+    let h = (face.size * 1.5).ceil()
+    let at = ui.Rect.new(x, cy - h / 2.0, w, h)
+    if text.is_empty() || !g.visible(at) { return }
+    // Text that does not fit ends in an ellipsis, so it stays in one piece.
+    let cuts: Vec<(u64, f32)> = if w < g.width(text, face) { [] } else { g.cuts_of(text, face) }
+    g.mark(.Text { at, text: text.clone(), face, color, cuts })
+}
+
+/// Text that starts at `x`, centered on `cy`. Returns its right edge.
+pub fn Gui.text(mut g: Gui, x: f32, cy: f32, text: str, face: Face, color: ui.Color) -> f32 needs { Mac } {
+    let w = g.width(text, face)
+    g.put(x, cy, w + 2.0, text, face, color)
+    x + w
+}
+
+/// Text that ends in an ellipsis instead of passing `right`.
+pub fn Gui.text_to(mut g: Gui, x: f32, cy: f32, right: f32, text: str, face: Face, color: ui.Color) needs { Mac } {
+    let w = g.width(text, face)
+    if right <= x { return }
+    g.put(x, cy, std.num.min(w + 2.0, right - x), text, face, color)
+}
+
+pub fn Gui.text_right(mut g: Gui, right: f32, cy: f32, text: str, face: Face, color: ui.Color) -> f32 needs { Mac } {
+    let w = g.width(text, face)
+    g.put(right - w, cy, w + 2.0, text, face, color)
+    right - w
+}
+
+pub fn Gui.text_mid(mut g: Gui, cx: f32, cy: f32, text: str, face: Face, color: ui.Color) needs { Mac } {
+    let w = g.width(text, face)
+    g.put(cx - w / 2.0, cy, w + 2.0, text, face, color)
+}
+
+/// Lays text out, or takes the same layout from an earlier frame. Give it back with `keep`.
+pub fn Gui.layout(mut g: Gui, move job: Job, width: f32) -> Galley needs { Mac } {
+    if g.galleys.remove(job.key(width)) is .Some(found) { return found.0 }
+    Galley.new(job, width)
+}
+
+pub fn Gui.keep(mut g: Gui, move galley: Galley) {
+    let frame = g.frame
+    g.galleys.insert(galley.key, (galley, frame))
+}
+
+/// Draws laid-out text with its top left corner at `x`, `y`.
+pub fn Gui.galley(mut g: Gui, x: f32, y: f32, t: Galley) needs { Mac } {
+    let line = t.job.line
+    let top = y
+    for i in 0..t.rows.len() {
+        let row = t.rows[i]
+        let area = ui.Rect.new(x, top, row.width + 1.0, line)
+        if g.visible(area) {
+            let from = row.start
+            for run in t.job.runs {
+                if run.end <= from { continue }
+                if from >= row.end { break }
+                let to = std.num.min(run.end, row.end)
+                g.run(x + t.x_in(i, from), x + t.x_in(i, to), top, line, t.job.text[from..to].clone(), run.format)
+                from = to
+            }
+        }
+        top += line
+    }
+}
+
+fn Gui.run(mut g: Gui, x: f32, right: f32, top: f32, line: f32, text: str, f: Format) needs { Mac } {
+    let w = right - x
+    if f.back is .Some(c) { g.fill(ui.Rect.new(x - 1.0, top - 1.0, w + 2.0, line + 2.0), c, 0.0) }
+    if f.under is .Some(c) { g.fill(ui.Rect.new(x, top + line - 0.5, w, 1.0), c, 0.0) }
+    // Text hangs from the top of its row. Decorations span the whole row.
+    g.put(x, top + g.tall(f.face) / 2.0, w + 2.0, text, f.face, f.color)
+    if f.strike is .Some(c) { g.fill(ui.Rect.new(x, top + line / 2.0 - 0.5, w, 1.0), c, 0.0) }
+}
+
+// Hints
+
+/// Shows `text` beside the pointer once it rests on the area.
+pub fn Gui.hint(mut g: Gui, r: Response, text: str) {
+    if !r.hovered || g.button_down { return }
+    if g.tip_id != r.id {
+        g.tip_id = r.id
+        g.tip_since = g.now
+    }
+    g.tip = text.clone()
+}
+
+pub fn Gui.draw_hint(mut g: Gui) needs { Mac } {
+    if g.tip.is_empty() {
+        g.tip_id = 0
+        return
+    }
+    if g.now - g.tip_since < 0.5 {
+        let at = g.tip_since + 0.5
+        g.wake(at)
+        return
+    }
+    let text = g.tip.clone()
+    let format = Format { face: font(14.0), color: g.c.body }
+    let t = g.layout(Job.plain(text, format, g.tall(format.face)), 380.0)
+    let w = t.width + 18.0
+    let h = t.height + 12.0
+    let x = std.num.clamp(g.x + 8.0, 4.0, std.num.max(g.size.w - w - 4.0, 4.0))
+    let y = if g.y + 22.0 + h > g.size.h { g.y - h - 6.0 } else { g.y + 22.0 }
+    g.popup(ui.Rect.new(x, y, w, h)) { mut g => g.galley(x + 9.0, y + 6.0, t) }
+    g.keep(t)
+}

@@ -20,6 +20,7 @@ bindgen = ["uniffi/cli"]
 [dependencies]
 serde_json = "1"
 emerald-core = { path = "../../../crates/core" }
+emerald-live-blocks = { path = "../../../crates/live-blocks" }
 uniffi = "0.30"
 
 [dev-dependencies]

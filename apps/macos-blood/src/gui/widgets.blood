@@ -1,0 +1,227 @@
+/// The shared controls.
+namespace emerald
+
+/// A square icon button with a hint.
+pub fn Gui.tool(mut g: Gui, id: u64, cx: f32, cy: f32, name: str, hint: str, c: ui.Color) -> Response needs { Mac } {
+    let r = g.click(id, around(cx, cy, 29.0, 29.0))
+    g.name(r, hint)
+    if r.hovered { g.fill(r.rect, g.c.hover, 6.0) }
+    g.icon(cx, cy, 18.0, if r.hovered && c == g.c.muted { g.c.text } else { c }, name)
+    g.hint(r, hint)
+    r
+}
+
+pub const ROW: f32 = 34.0
+
+/// A menu or sidebar row with an icon and an optional key.
+pub fn Gui.row(mut g: Gui, id: u64, rect: ui.Rect, icon: str, label: str, key: str, selected: bool) -> Response needs { Mac } {
+    let r = g.click(id, rect)
+    g.name(r, label)
+    let c = if selected { g.c.mint } else if icon == "trash" { g.c.red } else if r.hovered { g.c.text } else { g.c.body }
+    if selected || r.hovered { g.fill(inset(rect, 0.0, 1.0), if selected { g.c.active } else { g.c.hover }, 6.0) }
+    let cy = rect.y + rect.h / 2.0
+    g.icon(rect.x + 18.0, cy, 18.0, c, icon)
+    let end = if key.is_empty() { rect.right() - 10.0 } else { g.text_right(rect.right() - 10.0, cy, key, font(14.0), g.c.muted) }
+    g.text_to(rect.x + 36.0, cy, end - 4.0, label, font(16.0), c)
+    r
+}
+
+/// A line of a menu. One without a label is a rule.
+pub struct Item { pub icon: str = "", pub label: str = "", pub key: str = "", pub on: bool = false }
+
+pub fn item(icon: str, label: str, key: str = "") -> Item { Item { icon: icon.clone(), label: label.clone(), key: key.clone() } }
+
+/// Draws the menu `id` while it is open, and returns the chosen line. A choice closes it.
+pub fn Gui.menu(mut g: Gui, id: u64, w: f32, items: [Item]) -> Option<u64> needs { Mac } {
+    let h: f32 = 0.0
+    for i in items { h += if i.label.is_empty() { 1.0 } else { ROW } }
+    let picked: Option<u64> = .None
+    g.dropdown(id, w, h, 6.0) { mut g, r =>
+        let y = r.y
+        for i in 0..items.len() {
+            if items[i].label.is_empty() {
+                g.line((r.x + 8.0, y + 0.5), (r.right() - 8.0, y + 0.5), g.c.line)
+                y += 1.0
+                continue
+            }
+            if g.row(sub(id, i), ui.Rect.new(r.x, y, r.w, ROW), items[i].icon, items[i].label, items[i].key, items[i].on).clicked { picked = .Some(i) }
+            y += ROW
+        }
+    }
+    if picked.is_some() { g.close() }
+    picked
+}
+
+/// Text in rows of at most `w` points. Returns its bottom.
+pub fn Gui.paragraph(mut g: Gui, x: f32, y: f32, w: f32, text: str, face: Face, color: ui.Color) -> f32 needs { Mac } {
+    let t = g.layout(Job.plain(text, Format { face, color }, g.tall(face)), w)
+    g.galley(x, y, t)
+    let bottom = y + t.height
+    g.keep(t)
+    bottom
+}
+
+/// Text in at most `rows` rows.
+pub fn Gui.excerpt(mut g: Gui, r: ui.Rect, text: str, face: Face, color: ui.Color, rows: u64) needs { Mac } {
+    let line = g.tall(face)
+    if rows == 1 {
+        g.text_to(r.x, r.y + line / 2.0, r.right(), text, face, color)
+        return
+    }
+    let t = g.layout(Job.plain(text, Format { face, color }, line), r.w)
+    let shown = std.num.min(t.rows.len(), rows)
+    for i in 0..shown {
+        let row = t.rows[i]
+        // The last row takes the rest of the text, and ends in an ellipsis when it is too long.
+        let to = if i + 1 == shown { text.len() } else { row.end }
+        let part = text[row.start..to].clone()
+        g.put(r.x, r.y + (i.to_f32() + 0.5) * line, std.num.min(if to == row.end { row.width + 2.0 } else { r.w }, r.w), if i + 1 == shown && row.end < text.len() { "${text[row.start..row.end].trim()}…" } else { part.replace("\n", " ") }, face, color)
+    }
+    g.keep(t)
+}
+
+/// A short button that is only text.
+pub fn Gui.link(mut g: Gui, id: u64, x: f32, cy: f32, text: str, face: Face, color: ui.Color) -> Response needs { Mac } {
+    let w = g.width(text, face)
+    let r = g.click(id, ui.Rect.new(x, cy - 11.0, w, 22.0))
+    g.name(r, text)
+    let _ = g.text(x, cy, text, face, color)
+    if r.hovered { g.fill(ui.Rect.new(x, cy + face.size * 0.55, w, 1.0), color, 0.0) }
+    r
+}
+
+/// A framed button, as wide as its text.
+pub fn Gui.secondary(mut g: Gui, id: u64, x: f32, y: f32, h: f32, text: str, size: f32) -> Response needs { Mac } {
+    let w = g.width(text, font(size)) + 20.0
+    let r = g.click(id, ui.Rect.new(x, y, w, h))
+    g.name(r, text)
+    g.boxed(r.rect, if r.hovered { g.c.hover } else { g.c.surface }, 8.0, 1.0, g.c.line)
+    g.text_mid(x + w / 2.0, y + h / 2.0, text, font(size), if r.hovered { g.c.text } else { g.c.body })
+    r
+}
+
+/// A framed text field. It is 48 points high.
+pub fn Gui.input(mut g: Gui, id: u64, rect: ui.Rect, mut text: str, look: Field) -> FieldOut needs { Mac } {
+    g.boxed(rect, g.c.bg, 10.0, 1.0, g.c.shade(0x414852, 0xc3cad2))
+    g.field(id, inset(rect, 13.0, 1.0), mut text, look)
+}
+
+/// The filled button of a dialog.
+pub fn Gui.primary(mut g: Gui, id: u64, rect: ui.Rect, label: str, color: ui.Color) -> Response needs { Mac } {
+    let r = g.click(id, rect)
+    g.name(r, label)
+    g.fill(rect, if r.hovered { over(g.c.bg, color, 0.87) } else { color }, 8.0)
+    let (cx, cy) = mid(rect)
+    g.text_mid(cx, cy, label, bold(14.0), if color == g.c.hover { g.c.text } else { g.c.bg })
+    r
+}
+
+/// The larger button of the empty states.
+pub fn Gui.button(mut g: Gui, id: u64, rect: ui.Rect, label: str, color: ui.Color) -> Response needs { Mac } {
+    let r = g.click(id, rect)
+    g.name(r, label)
+    g.fill(rect, if r.hovered { over(g.c.bg, color, 0.87) } else { color }, 7.0)
+    let (cx, cy) = mid(rect)
+    g.text_mid(cx, cy, label, bold(16.0), if color == g.c.hover { g.c.text } else { g.c.side })
+    r
+}
+
+pub fn Gui.scroll_of(g: Gui, id: u64) -> f32 { g.scrolls.get_cloned(id) ?? 0.0 }
+
+pub fn Gui.scroll_to(mut g: Gui, id: u64, y: f32) { g.scrolls.insert(id, std.num.max(y, 0.0)) }
+
+/// A vertical scroll area. `body` gets the y of its content and returns the content's bottom.
+pub fn Gui.scroll(mut g: Gui, id: u64, view: ui.Rect, body: |mut Gui, f32| -> f32) {
+    let was = g.clip
+    g.clip = overlap(was, view)
+    let start = g.scroll_of(id)
+    let bottom = body(mut g, view.y - start)
+    let most = std.num.max(bottom + start - view.y - view.h, 0.0)
+    let at = g.scroll_of(id)
+    if g.reveal is .Some(want) {
+        let r = want.0
+        if want.1 || (r.y < view.y && r.bottom() < view.bottom()) || r.h > view.h { at += r.y - view.y } else if r.bottom() > view.bottom() { at += r.bottom() - view.bottom() }
+        g.reveal = .None
+    }
+    if g.event is .Wheel { dy, .. } && !g.used && g.over(view) && most > 0.0 {
+        at += dy
+        g.used = true
+    }
+    if (most > 0.0) != g.barred.contains(id) {
+        if most > 0.0 { g.barred.insert(id) } else { g.barred.remove(id) }
+        g.redo = true
+    }
+    let thumb_h = std.num.max(view.h * view.h / (view.h + most), 28.0)
+    if most > 0.0 {
+        let track = ui.Rect.new(view.right() - 9.0, view.y, 9.0, view.h)
+        let r = g.drag(sub(id, 1), track)
+        if r.dragged && r.dy != 0.0 { at += r.dy * most / std.num.max(view.h - thumb_h, 1.0) }
+        let live = r.hovered || r.down
+        let y = view.y + (view.h - thumb_h) * std.num.clamp(at / most, 0.0, 1.0)
+        let w: f32 = if live { 10.0 } else { 2.0 }
+        g.fill(ui.Rect.new(view.right() - w, view.y, w, view.h), if live { over(g.c.bg, g.c.side, 0.6) } else { g.c.side }, 2.0)
+        g.fill(ui.Rect.new(view.right() - w, y, w, thumb_h), if live { over(g.c.side, g.c.shade(0x464646, 0xdcdcdc), 0.6) } else { g.c.shade(0x3c3c3c, 0xe6e6e6) }, 2.0)
+    }
+    at = std.num.clamp(at, 0.0, most)
+    if at != start { g.redo = true }
+    g.scrolls.insert(id, at)
+    g.clip = was
+}
+
+/// The width that the content of scroll area `id` leaves for its bar.
+fn Gui.gutter(g: Gui, id: u64) -> f32 { if g.barred.contains(id) { 6.0 } else { 0.0 } }
+
+/// A sideways scroll area for content `wide` points wide. `body` gets the x of its content.
+pub fn Gui.scroll_across(mut g: Gui, id: u64, view: ui.Rect, wide: f32, body: |mut Gui, f32| -> ()) {
+    let was = g.clip
+    g.clip = overlap(was, view)
+    let most = std.num.max(wide - view.w, 0.0)
+    let start = std.num.min(g.scroll_of(id), most)
+    let at = start
+    if g.event is .Wheel { dx, dy } && !g.used && g.over(view) && most > 0.0 {
+        let by = if dx == 0.0 && g.mods.shift { dy } else { dx }
+        // A mostly vertical gesture belongs to the note.
+        if by.abs() > dy.abs() || g.mods.shift {
+            at += by
+            g.used = true
+        }
+    }
+    body(mut g, view.x - start)
+    if g.reveal is .Some(want) {
+        let r = want.0
+        if r.x < view.x { at += r.x - view.x } else if r.right() > view.right() { at += std.num.min(r.right() - view.right(), r.x - view.x) }
+    }
+    if most > 0.0 {
+        let w = std.num.max(view.w * view.w / wide, 28.0)
+        let r = g.drag(sub(id, 1), ui.Rect.new(view.x, view.bottom() - 8.0, view.w, 8.0))
+        if r.dragged { at += r.dx * most / std.num.max(view.w - w, 1.0) }
+        if g.over(view) || r.down { g.fill(ui.Rect.new(view.x + (view.w - w) * std.num.clamp(at / most, 0.0, 1.0), view.bottom() - 5.0, w, 4.0), fade(g.c.muted, 0.45), 2.0) }
+    }
+    at = std.num.clamp(at, 0.0, most)
+    if at != start { g.redo = true }
+    g.scrolls.insert(id, at)
+    g.clip = was
+}
+
+/// Names a control for VoiceOver.
+pub fn Gui.name(mut g: Gui, r: Response, label: str) {
+    let seen = overlap(r.rect, g.clip)
+    if seen.w > 0.0 && seen.h > 0.0 { g.names.push(Name { id: r.id, rect: seen, layer: g.layer, label: label.clone() }) }
+}
+
+/// Draws a list to choose from while the popup `id` is open. A long list scrolls.
+pub fn Gui.choices(mut g: Gui, id: u64, w: f32, icon: str, labels: Vec<str>, chosen: Option<u64>) -> Option<u64> needs { Mac } {
+    let picked: Option<u64> = .None
+    let high = labels.len().to_f32() * ROW
+    g.dropdown(id, w, std.num.min(high, 340.0), 6.0) { mut g, r =>
+        g.scroll(sub(id, 999999), r) { mut g, top =>
+            for i in 0..labels.len() {
+                let line = ui.Rect.new(r.x, top + i.to_f32() * ROW, r.w, ROW)
+                if g.visible(line) && g.row(sub(id, i), line, icon, labels[i], "", chosen == .Some(i)).clicked { picked = .Some(i) }
+            }
+            top + high
+        }
+    }
+    if picked.is_some() { g.close() }
+    picked
+}

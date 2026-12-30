@@ -1,0 +1,64 @@
+/// Small string helpers shared by the Markdown code.
+namespace emerald.core
+
+/// A failure to show as is.
+pub struct Fail {
+    pub message: str,
+    /// Another file already has the name.
+    pub exists: bool = false,
+}
+
+pub fn cut(s: str, sep: str) -> Option<(view str, view str)> from { s } {
+    let at = s.find(sep) ?? return .None
+    .Some((s[..at], s[at + sep.len()..]))
+}
+
+pub fn cut_last(s: str, sep: str) -> Option<(view str, view str)> from { s } {
+    let at = std.text.rfind(s, sep) ?? return .None
+    .Some((s[..at], s[at + sep.len()..]))
+}
+
+pub fn after(s: str, prefix: str) -> Option<view str> from { s } {
+    if s.starts_with(prefix) { .Some(s[prefix.len()..]) } else { .None }
+}
+
+pub fn before(s: str, suffix: str) -> Option<view str> from { s } {
+    if s.ends_with(suffix) { .Some(s[..s.len() - suffix.len()]) } else { .None }
+}
+
+pub fn digits(s: str) -> bool {
+    !s.is_empty() && std.text.skip_bytes(s, 0, std.text.is_ascii_digit) == s.len()
+}
+
+/// How many of `b` the text starts with.
+pub fn run_of(s: str, b: u8) -> u64 {
+    let n: u64 = 0
+    while n < s.len() && s.byte(n) == b { n += 1 }
+    n
+}
+
+/// Byte ranges of the lines in `s`, each with its line break. The last line may have none.
+pub fn line_ranges(s: str) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let from: u64 = 0
+    while from < s.len() {
+        let end = std.text.find_byte_in(s, from, s.len(), '\n')
+        let stop = if end < s.len() { end + 1 } else { end }
+        out.push((from, stop))
+        from = stop
+    }
+    out
+}
+
+/// The byte offset of character `n`, or the end of the text.
+pub fn byte_at(s: str, n: u64) -> u64 {
+    let at: u64 = 0
+    for _ in 0..n {
+        if at >= s.len() { return s.len() }
+        at += std.text.scalar_len(s.byte(at))
+    }
+    at
+}
+
+/// At most `n` characters from the start.
+pub fn take_chars(s: str, n: u64) -> view str { s[..byte_at(s, n)] }

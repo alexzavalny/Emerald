@@ -10,6 +10,7 @@ use std::{
     sync::{Mutex, MutexGuard, PoisonError},
 };
 
+mod live;
 uniffi::setup_scaffolding!();
 
 #[derive(Debug, uniffi::Error)]
@@ -93,6 +94,7 @@ pub enum BlockKind {
     Quote,
     Code,
     Divider,
+    Live { reference: live::LiveReference },
     Image { target: String },
     Table { rows: Vec<Vec<TableCell>> },
     Properties,
@@ -210,12 +212,11 @@ fn styled(b: &Block) -> StyledBlock {
             BlockKind::Divider
         }
         Kind::Live => {
-            // Keep the source intact while showing the fallback title in reading mode.
-            let reference = emerald_core::live_block::LiveBlockRef::parse(&b.text).unwrap();
-            let start = from + 2;
-            hidden.push(range(&source, 0..start));
-            hidden.push(range(&source, start + reference.label.len()..source.len()));
-            BlockKind::Text
+            hidden.push(all);
+            let r = emerald_core::live_block::LiveBlockRef::parse(&b.text).unwrap();
+            BlockKind::Live {
+                reference: r.into(),
+            }
         }
         Kind::Image => {
             hidden.push(all);
@@ -500,12 +501,14 @@ impl Vault {
         Ok(())
     }
 
+    /// Moves an item and updates links to it. Returns how many notes with links were left
+    /// alone because their files changed elsewhere.
     pub fn relocate(
         &self,
         path: String,
         destination: Option<String>,
         directory: bool,
-    ) -> Result<()> {
+    ) -> Result<u32> {
         if let Some(target) = &destination
             && directory
             && target.starts_with(&format!("{path}/"))
@@ -514,9 +517,11 @@ impl Vault {
                 "Cannot move a folder inside itself.".into(),
             ));
         }
-        vault::move_item(&self.root, &path, destination.as_deref(), directory)?;
+        let moved = self
+            .index()
+            .move_item(&self.root, &path, destination.as_deref(), directory)?;
         self.refresh();
-        Ok(())
+        Ok(moved.skipped as u32)
     }
 
     pub fn attach(&self, path: String, png: Vec<u8>) -> Result<String> {
@@ -534,12 +539,7 @@ impl Vault {
 
     /// The file for a picture in a note. Web addresses and paths outside the vault have none.
     pub fn image_file(&self, note: String, target: String) -> Option<String> {
-        let target = target.replace("%20", " ");
-        let path = match folder(&note) {
-            "" => target,
-            dir => format!("{dir}/{target}"),
-        };
-        let file = vault::checked(&self.root, &path).ok()?;
+        let file = vault::checked(&self.root, &vault::relative(&note, &target)?).ok()?;
         file.is_file().then(|| file.to_string_lossy().into())
     }
 

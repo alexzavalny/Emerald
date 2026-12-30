@@ -1,0 +1,299 @@
+/// Tables: cells that edit in place, and changes to rows and columns.
+namespace emerald
+
+const CELL_PAD: f32 = 12.0
+const CELL_MENU: f32 = 24.0
+
+enum GridEdit { Row(u64), Column(u64), RemoveRow, RemoveColumn, Align(str), Paste(str) }
+
+/// 0 for left, 1 for center and 2 for right.
+fn alignment(delimiter: str) -> u64 { if !delimiter.ends_with(":") { 0 } else if delimiter.starts_with(":") { 1 } else { 2 } }
+
+fn Editor.change_grid(mut e: Editor, i: u64, row: u64, column: u64, change: GridEdit) {
+    let b = e.doc.blocks[i].clone()
+    let t = b.table.clone() ?? return
+    let r = row
+    let c = column
+    let before = caret(i, r * t.columns() + c)
+    match change {
+        .Row(at) => {
+            t.insert_row(at)
+            r = at
+        }
+        .Column(at) => {
+            t.insert_column(at)
+            c = at
+        }
+        .RemoveRow => {
+            let _ = (try t.rows.remove(r)).ok()
+            r = std.num.min(r, t.rows.len() - 1)
+        }
+        .RemoveColumn => {
+            t.remove_column(c)
+            c = std.num.min(c, t.columns() - 1)
+        }
+        .Align(marker) => t.delimiters[c] = marker.clone()
+        .Paste(data) => t.paste(r, c, data)
+    }
+    let next = caret(i, r * t.columns() + c)
+    e.doc.change(i, i + 1, [emerald.core.Block.from_table(b.prefix.clone(), t)], before)
+    e.modified(next)
+}
+
+fn Editor.leave_grid(mut e: Editor, i: u64) {
+    let plain = i + 1 < e.visible().1 && e.doc.blocks[i + 1].kind() == .Text && e.doc.blocks[i + 1].text.is_empty()
+    if plain { e.put_caret(caret(i + 1, 0)) } else { e.insert_blank(i + 1) }
+}
+
+/// Handles the keys that move between cells. Returns whether one did.
+fn Editor.grid_keys(mut e: Editor, mut g: Gui, i: u64, t: emerald.core.Table) -> bool needs { Mac } {
+    let pos = e.caret.at
+    let n = t.columns()
+    let count = t.rows.len() * n
+    let (r, c) = (pos / n, pos % n)
+    if g.pasted() is .Some(data) && (data.contains("\t") || data.contains("\n")) {
+        g.used = true
+        e.change_grid(i, r, c, .Paste(data.clone()))
+        return true
+    }
+    if g.key(.Enter, CMD) {
+        e.leave_grid(i)
+        return true
+    }
+    let up = g.key(.Up, ui.Mods { cmd: true, shift: true })
+    if up || g.key(.Down, ui.Mods { cmd: true, shift: true }) {
+        e.move_by_key(i, up, pos)
+        return true
+    }
+    let (from, to) = g.edit.range()
+    let shift = ui.Mods { shift: true }
+    let next: Option<u64> = .None
+    if g.key(.Tab, shift) || (from == to && from == 0 && g.key(.Left, NONE)) {
+        if pos > 0 { next = .Some(pos - 1) }
+    } else if g.key(.Tab, NONE) {
+        next = .Some(pos + 1)
+    } else if g.key(.Enter, shift) || g.key(.Up, NONE) {
+        if pos >= n { next = .Some(pos - n) }
+    } else if g.key(.Enter, NONE) {
+        next = .Some(pos + n)
+    } else if g.key(.Down, NONE) {
+        if pos + n >= count {
+            let after = e.next_visible(i)
+            if after < e.visible().1 { e.put_caret(caret(after, 0)) }
+            return true
+        }
+        next = .Some(pos + n)
+    } else if pos + 1 < count && from == to && from == Inline.new(t.rows[r][c]).text.len() && g.key(.Right, NONE) {
+        next = .Some(pos + 1)
+    } else {
+        return false
+    }
+    if next is .Some(to_cell) {
+        if to_cell >= count { e.change_grid(i, r, c, .Row(t.rows.len())) }
+        e.put_caret(caret(i, to_cell))
+    } else if i > e.visible().0 {
+        let prev = e.previous_visible(i)
+        e.put_caret(caret(prev, std.u64.MAX))
+    }
+    true
+}
+
+/// Draws a table. Returns its height.
+fn Editor.grid(mut e: Editor, mut g: Gui, i: u64, x: f32, y: f32, w: f32, focused: bool) -> f32 needs { Mac } {
+    let t = e.doc.blocks[i].table.clone() ?? return 0.0
+    let cols = t.columns()
+    let active: Option<u64> = if e.active == .Some(i) { .Some(e.caret.at) } else { .None }
+    if active is .Some(pos) {
+        let key = sub(block_id(i), pos)
+        if focused {
+            e.doc.end_typing()
+            let len = Inline.new(t.rows[pos / cols][pos % cols]).text.len()
+            let at = std.mem.replace(mut e.cell_cursor, .None)
+            if at is .Some(p) { g.select(key, p, p) } else { g.select(key, 0, len) }
+        }
+        if g.focus == key && e.grid_keys(mut g, i, t) { return e.heights[i] }
+        if g.focus != key { e.active = .None }
+    }
+    let cell_w = std.num.max(w / cols.to_f32(), 148.0)
+    let text_w = cell_w - CELL_PAD - CELL_MENU - 4.0
+    let grid_w = cell_w * cols.to_f32()
+    // Measure first: a row is as high as its tallest cell.
+    let cells: Vec<Galley> = []
+    let heights: Vec<f32> = []
+    let total: f32 = 0.0
+    for r in 0..t.rows.len() {
+        let h: f32 = if r == 0 { 43.0 } else { 40.0 }
+        for value in t.rows[r] {
+            let galley = g.layout(Inline.new(value).cell_job(r == 0, g.c), text_w)
+            h = std.num.max(h, galley.height + 16.0)
+            cells.push(galley)
+        }
+        heights.push(h)
+        total += h
+    }
+    let across = grid_w > w + 1.0
+    let shown = total + (if across { 8.0 } else { 0.0 })
+    let edit: Option<(u64, u64, GridEdit)> = .None
+    let frame: Option<ui.Rect> = .None
+    g.scroll_across(sub(block_id(i), 9999999), ui.Rect.new(x, y, w, shown), grid_w) { mut g, left =>
+        let top = y
+        for r in 0..t.rows.len() {
+            let h = heights[r]
+            let area = ui.Rect.new(left, top, grid_w, h)
+            let here = if active is .Some(pos) { pos / cols == r } else { false }
+            if g.visible(area) || here {
+                if r == 0 {
+                    g.fill(area, g.c.shade(0x21312f, 0xe9f5f0), 7.0)
+                    if t.rows.len() > 1 { g.fill(ui.Rect.new(left, top + h - 8.0, grid_w, 8.0), g.c.shade(0x21312f, 0xe9f5f0), 0.0) }
+                } else {
+                    g.line((left, top), (left + grid_w, top), g.c.border)
+                }
+                for c in 0..cols {
+                    let pos = r * cols + c
+                    let cell = ui.Rect.new(left + c.to_f32() * cell_w, top, cell_w, h)
+                    let selected = active == .Some(pos)
+                    if selected {
+                        frame = .Some(cell)
+                        if focused { g.show(cell, false) }
+                    }
+                    let change = e.show_cell(mut g, i, t, r, c, cell, cells[pos], selected)
+                    if change is .Some(done) { edit = .Some((r, c, done.clone())) }
+                }
+            }
+            top += h
+        }
+        g.outline(ui.Rect.new(left, y, grid_w, total), g.c.border, 7.0, 1.0)
+        if frame is .Some(cell) { g.outline(cell, g.c.mint, 5.0, 1.5) }
+    }
+    for galley in move cells { g.keep(galley) }
+    let bar = ui.Rect.new(x, y + shown + 4.0, w, 30.0)
+    if focused && frame is .Some(cell) {
+        let whole = ui.Rect.new(x, y - 6.0, w, bar.bottom() - y + 12.0)
+        // Show the whole table when it fits.
+        g.show(if whole.h < g.clip.h { whole } else { inset(cell, 0.0, -6.0) }, false)
+    }
+    let cy = bar.y + 15.0
+    for (from, wide, name, change) in [(0.0f32, 71.0f32, "Row", GridEdit.Row(t.rows.len())), (74.0f32, 98.0f32, "Column", GridEdit.Column(cols))] {
+        let spot = ui.Rect.new(x + from, bar.y, wide, 30.0)
+        let r = g.click(id("add ${name}", i), spot)
+        g.name(r, "Add ${name}")
+        if r.hovered { g.fill(spot, g.c.active, 6.0) }
+        let c = if r.hovered { g.c.mint } else { g.c.muted }
+        g.icon(spot.x + 16.0, cy, 16.0, c, "plus")
+        let _ = g.text(spot.x + 29.0, cy, name, font(14.0), c)
+        if r.clicked { edit = .Some((0, 0, change.clone())) }
+    }
+    let leave = false
+    if active.is_some() && w >= 325.0 {
+        if w > 560.0 { let _ = g.text_right(bar.right() - 154.0, cy, "Tab  next cell     Enter  down", font(13.0), g.c.dim) }
+        let spot = ui.Rect.new(bar.right() - 142.0, bar.y, 142.0, 30.0)
+        let r = g.click(id("exit table", i), spot)
+        g.name(r, "Exit table")
+        if r.hovered { g.fill(spot, g.c.hover, 6.0) }
+        g.text_mid(spot.x + 71.0, cy, "Exit table   ⌘ Enter", font(14.0), if r.hovered { g.c.text } else { g.c.muted })
+        leave = r.clicked
+    }
+    if leave { e.leave_grid(i) } else if edit is .Some(change) { e.change_grid(i, change.0, change.1, change.2) }
+    bar.bottom() - y
+}
+
+fn Editor.show_cell(mut e: Editor, mut g: Gui, i: u64, t: emerald.core.Table, r: u64, c: u64, cell: ui.Rect, shown: Galley, selected: bool) -> Option<GridEdit> needs { Mac } {
+    let pos = r * t.columns() + c
+    let key = sub(block_id(i), pos)
+    let value = t.rows[r][c].clone()
+    let over = g.over(cell)
+    if selected || over { g.fill(inset(cell, 1.0, 1.0), if selected { g.c.active } else { g.c.hover }, 4.0) }
+    if c > 0 { g.line((cell.x, cell.y), (cell.x, cell.bottom()), g.c.border) }
+    let inner = ui.Rect.new(cell.x + CELL_PAD, cell.y + 8.0, cell.w - CELL_PAD - CELL_MENU - 4.0, cell.h - 16.0)
+    let align = alignment(t.delimiters[c])
+    let left = inner.x + (inner.w - shown.width) * align.to_f32() / 2.0
+    let top = inner.y + (inner.h - shown.height) / 2.0
+    let inline = Inline.new(value)
+    let res = g.click_and_drag(key, cell)
+    g.name(res, "Row ${r + 1}, column ${c + 1} · ${value}")
+    let hint = if r == 0 && value.is_empty() { "Column ${c + 1}" } else { "" }
+    if selected && g.focus == key {
+        let text = inline.text.clone()
+        let changed = g.type_into(mut text, shown, false, false)
+        g.point_into(key, res, inline.text, shown, left, top)
+        g.selection(shown, left, top)
+        g.galley(left, top, shown)
+        if text.is_empty() && !hint.is_empty() { g.text_to(inner.x, inner.y + inner.h / 2.0, inner.right(), hint, font(16.0), g.c.muted) }
+        g.draw_caret(shown, left, top, if r == 0 { bold(16.0) } else { font(16.0) })
+        if changed {
+            let next = t.clone()
+            next.rows[r][c] = inline.edited(value, text, g.edit.head)
+            e.doc.edit(i, emerald.core.Block.from_table(e.doc.blocks[i].prefix.clone(), next), pos, g.now)
+            e.changed = true
+        }
+    } else {
+        let at = shown.at(g.x - left, g.y - top)
+        let on_text = g.x >= left && g.x < left + shown.width && g.y >= top && g.y < top + shown.height
+        let link: Option<str> = if on_text { inline.hit(at).1 } else { .None }
+        if res.hovered { g.cursor = if link.is_some() { .Hand } else { .Text } }
+        if res.clicked {
+            if link is .Some(target) {
+                e.action = .Some(.Link(target.clone()))
+            } else {
+                e.put_caret(caret(i, pos))
+                e.cell_cursor = .Some(at)
+            }
+        }
+        if hint.is_empty() { g.galley(left, top, shown) } else { g.text_to(inner.x, inner.y + inner.h / 2.0, inner.right(), hint, font(16.0), g.c.muted) }
+    }
+    cell_menu(mut g, sub(key, 1), t, r, c, cell, selected || over, selected, res.secondary)
+}
+
+fn cell_menu(mut g: Gui, key: u64, t: emerald.core.Table, r: u64, c: u64, cell: ui.Rect, near: bool, selected: bool, secondary: bool) -> Option<GridEdit> needs { Mac } {
+    let (cx, cy) = (cell.right() - 15.0, cell.y + 20.0)
+    let spot = around(cx, cy, 23.0, 26.0)
+    let res = g.click(sub(key, 1), spot)
+    g.name(res, "Options for row ${r + 1}, column ${c + 1}")
+    g.hint(res, "Row and column options")
+    let open = g.is_open(key)
+    if near || open {
+        if res.hovered || open { g.fill(spot, g.c.line, 5.0) }
+        g.icon(cx, cy, 16.0, if selected || open { g.c.mint } else { g.c.muted }, "down")
+    }
+    if res.clicked || secondary { g.toggle(key, spot.x, spot.bottom() + 4.0) }
+    let trash = (if t.rows.len() > 1 { 1u64 } else { 0 }) + (if t.columns() > 1 { 1u64 } else { 0 })
+    let picked: Option<GridEdit> = .None
+    g.dropdown(key, 197.0, 34.0 + 2.0 + ROW * (4 + trash).to_f32(), 6.0) { mut g, area =>
+        let _ = g.text(area.x + 10.0, area.y + 17.0, "Align", font(15.0), g.c.body)
+        let marks = [("Left", "---"), ("Center", ":---:"), ("Right", "---:")]
+        for n in 0..3u64 {
+            let mx = area.right() - 91.0 + n.to_f32() * 36.0
+            let my = area.y + 17.0
+            let b = g.click(sub(key, 10 + n), around(mx, my, 33.0, 28.0))
+            g.name(b, marks[n].0)
+            g.hint(b, "Align column · ${marks[n].0}")
+            let on = alignment(t.delimiters[c]) == n
+            if on || b.hovered { g.fill(b.rect, if on { g.c.active } else { g.c.hover }, 5.0) }
+            for dy in [-5.0f32, 0.0f32, 5.0f32] {
+                let short: f32 = if dy == 0.0 { 6.0 } else { 0.0 }
+                let from = mx - 8.0 + n.to_f32() * short * 0.5
+                g.stroke((from, my + dy), (from + 16.0 - short, my + dy), 1.5, if on { g.c.mint } else { g.c.body })
+            }
+            if b.clicked { picked = .Some(.Align(marks[n].1.clone())) }
+        }
+        let y = area.y + 34.0
+        g.line((area.x + 6.0, y + 0.5), (area.right() - 6.0, y + 0.5), g.c.line)
+        y += 1.0
+        for n in 0..4u64 {
+            let name = ["Row above", "Row below", "Column left", "Column right"][n]
+            if g.row(sub(key, 20 + n), ui.Rect.new(area.x, y, area.w, ROW), "plus", name, "", false).clicked {
+                picked = .Some(if n < 2 { .Row(r + n) } else { .Column(c + n - 2) })
+            }
+            y += ROW
+        }
+        g.line((area.x + 6.0, y + 0.5), (area.right() - 6.0, y + 0.5), g.c.line)
+        y += 1.0
+        if t.rows.len() > 1 {
+            if g.row(sub(key, 30), ui.Rect.new(area.x, y, area.w, ROW), "trash", "Delete row", "", false).clicked { picked = .Some(.RemoveRow) }
+            y += ROW
+        }
+        if t.columns() > 1 && g.row(sub(key, 31), ui.Rect.new(area.x, y, area.w, ROW), "trash", "Delete column", "", false).clicked { picked = .Some(.RemoveColumn) }
+    }
+    if picked.is_some() { g.close() }
+    picked
+}

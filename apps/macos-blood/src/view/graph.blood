@@ -1,0 +1,119 @@
+/// The network of linked notes: small in the details, or across the window.
+namespace emerald
+
+struct Node { path: str, x: f32, y: f32 }
+
+pub struct Graph { nodes: Vec<Node> = [], edges: Vec<(u64, u64)> = [], scale: f32 = 1.0, pan_x: f32 = 0.0, pan_y: f32 = 0.0 }
+
+/// What a click on the graph asks for.
+enum GraphPick { None, Note(str), Expand }
+
+fn Graph.new(idx: emerald.core.Index, open: str, full: bool, backlinks: Vec<(str, str)>) -> Graph {
+    let g = Graph {}
+    // The global graph is still there after the last tab closed.
+    let current = if full && open.is_empty() && !idx.notes.is_empty() { idx.notes[0].path.clone() } else { open.clone() }
+    if !idx.has(current) { return g }
+    let paths: Vec<str> = [current.clone()]
+    if full {
+        for n in idx.notes { if n.path != current { paths.push(n.path.clone()) } }
+    } else {
+        let near: Vec<str> = []
+        if idx.note(current) is .Some(note) { for l in note.links { if idx.resolve(current, l.0) is .Some(to) { near.push(to.to_owned()) } } }
+        for b in backlinks { near.push(b.0.clone()) }
+        for path in near {
+            if paths.len() == 11 { break }
+            if !paths.contains(path) { paths.push(path.clone()) }
+        }
+    }
+    let ids = Map.new<str, u64>()
+    for i in 0..paths.len() { ids.insert(paths[i].clone(), i) }
+    let n = paths.len()
+    for i in 0..n {
+        let angle = if n <= 11 { (if i > 0 { i - 1 } else { 0 }).to_f32() * 6.2831855 / std.num.max(n - 1, 1).to_f32() - 2.65 } else { i.to_f32() * 2.399963 }
+        let radius: f32 = if i == 0 { 0.0 } else if n <= 11 { if i % 2 == 1 { 0.98 } else { 0.85 } } else { (i.to_f32() / n.to_f32()).sqrt() }
+        g.nodes.push(Node { path: paths[i].clone(), x: angle.cos() * radius, y: angle.sin() * radius })
+        if idx.note(paths[i]) is .Some(note) {
+            for l in note.links {
+                if idx.resolve(paths[i], l.0) is .Some(to) && ids.get_cloned(to.to_owned()) is .Some(j) && j != i { g.edges.push((i, j)) }
+            }
+        }
+    }
+    g
+}
+
+fn Graph.draw(mut n: Graph, mut g: Gui, r: ui.Rect, full: bool) -> GraphPick needs { Mac } {
+    let res = g.click_and_drag(id("network"), r)
+    g.name(res, if full { "Graph" } else { "Local graph" })
+    g.fill(r, if full { g.c.bg } else { g.c.side }, 10.0)
+    let picked: GraphPick = .None
+    g.clipped(r) { mut g => picked = n.draw_inside(mut g, r, full, res) }
+    picked
+}
+
+fn Graph.draw_inside(mut n: Graph, mut g: Gui, r: ui.Rect, full: bool, res: Response) -> GraphPick needs { Mac } {
+    let step: f32 = if full { 24.0 } else { 15.0 }
+    let grid = g.c.shade(0x30363c, 0xd8dde3)
+    let y: f32 = 8.0
+    while y < r.h {
+        let x: f32 = 8.0
+        while x < r.w {
+            g.dot(r.x + x, r.y + y, 0.75, grid)
+            x += step
+        }
+        y += step
+    }
+    if full {
+        if res.double {
+            n.pan_x = 0.0
+            n.pan_y = 0.0
+            n.scale = 1.0
+        }
+        if res.dragged {
+            n.pan_x += res.dx
+            n.pan_y += res.dy
+        }
+        if res.hovered && !g.used {
+            let zoom: f32 = match g.event { .Wheel { dy, .. } => (-dy * 0.004).exp(), .Pinch(by) => by, _ => 1.0 }
+            n.scale = std.num.clamp(n.scale * zoom, 0.35, 25.0)
+        }
+    }
+    let under = if full { g.c.bg } else { g.c.side }
+    let k: f32 = if full { 0.39 } else { 0.405 }
+    let (cx, cy) = mid(r)
+    let at: Vec<(f32, f32)> = [(cx + p.x * r.w * k * n.scale + n.pan_x, cy + p.y * r.h * k * n.scale + n.pan_y) for p in n.nodes]
+    let hover: Option<u64> = .None
+    if res.hovered {
+        for i in 0..at.len() {
+            let dx = at[i].0 - g.x
+            let dy = at[i].1 - g.y
+            if hover.is_none() && dx * dx + dy * dy < 196.0 { hover = .Some(i) }
+        }
+    }
+    for e in n.edges {
+        let lit = hover == .Some(e.0) || hover == .Some(e.1)
+        g.stroke(at[e.0], at[e.1], 1.2, if lit { g.c.mint } else { g.c.shade(0x45535e, 0xb3bdc7) })
+    }
+    let i = n.nodes.len()
+    while i > 0 {
+        i -= 1
+        let (x, y) = at[i]
+        if !holds(r, x, y) { continue }
+        let c = [g.c.mint, g.c.blue, g.c.lilac, g.c.gold, g.c.shade(0x79cbcf, 0x1b7f86), g.c.shade(0xf19eb1, 0xb83e5e)][i % 6]
+        let radius: f32 = if full { if i == 0 { 11.0 } else { 8.0 } } else if i == 0 { 8.0 } else { 5.5 }
+        if i == 0 || hover == .Some(i) {
+            g.dot(x, y, radius + 6.0, over(under, c, 0.16))
+            g.ring(x, y, radius + 5.0, 1.0, over(under, c, 0.6))
+        }
+        g.dot(x, y, radius, c)
+        if full && (n.nodes.len() < 60 || n.scale > 3.0 || i == 0) { g.text_mid(x, y + radius + 18.0, emerald.core.title(n.nodes[i].path).to_owned(), font(15.0), g.c.body) }
+    }
+    if hover is .Some(i) {
+        g.cursor = .Hand
+        g.hint(res, emerald.core.title(n.nodes[i].path).to_owned())
+        if res.clicked { return .Note(n.nodes[i].path.clone()) }
+        return .None
+    }
+    if !full && res.clicked { return .Expand }
+    g.cursor = if full { .Arrow } else { .Hand }
+    .None
+}

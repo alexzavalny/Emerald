@@ -1,0 +1,85 @@
+/// Styled runs inside a block.
+namespace emerald.core
+
+@derive(Eq)
+pub enum Style {
+    Bold,
+    Italic,
+    Strike,
+    Code,
+    /// The target as written: a note, a web address or a file.
+    Link(str),
+    Tag(str),
+}
+
+/// A styled run. The bytes of `outer` outside `inner` are Markdown syntax.
+@derive(Eq)
+pub struct Span {
+    pub outer: (u64, u64),
+    pub inner: (u64, u64),
+    pub style: Style,
+}
+
+fn is_tag_char(c: std.text.Char) -> bool { std.text.is_alphanumeric(c) || c == '-' || c == '_' || c == '/' || c == '#' }
+
+fn wiki_span(raw: str, i: u64) -> Option<Span> {
+    if !std.text.matches_at(raw, i, "[[") { return .None }
+    let close = raw.find_from("]]", i + 2) ?? return .None
+    let inside = raw[i + 2..close]
+    let from = if cut(inside, "|") is .Some(p) { close - p.1.len() } else { i + 2 }
+    .Some(Span { outer: (i, close + 2), inner: (from, close), style: .Link(inside.clone()) })
+}
+
+fn link_span(raw: str, i: u64) -> Option<Span> {
+    if raw.byte(i) != '[' { return .None }
+    let mid = raw.find_from("](", i + 1) ?? return .None
+    let close = raw.find_from(")", mid + 2) ?? return .None
+    .Some(Span { outer: (i, close + 1), inner: (i + 1, mid), style: .Link(raw[mid + 2..close].clone()) })
+}
+
+fn tag_span(raw: str, i: u64) -> Option<Span> {
+    if i > 0 && !std.text.is_whitespace(std.text.decode_char(raw, std.text.char_start_before(raw, i)).c) { return .None }
+    let end = i
+    while end < raw.len() {
+        let d = std.text.decode_char(raw, end)
+        if !is_tag_char(d.c) { break }
+        end += d.len
+    }
+    if end - i < 2 { return .None }
+    .Some(Span { outer: (i, end), inner: (i, end), style: .Tag(raw[i..end].clone()) })
+}
+
+fn marked_span(raw: str, i: u64) -> Option<Span> {
+    let c = raw.byte(i)
+    let double = std.text.matches_at(raw, i, "**") || std.text.matches_at(raw, i, "~~")
+    if c != '*' && c != '`' && !double { return .None }
+    let n: u64 = if double { 2 } else { 1 }
+    let close = raw.find_from(raw[i..i + n], i + n) ?? return .None
+    if close == i + n { return .None }
+    let style: Style = if c == '`' { .Code } else if c == '~' { .Strike } else if double { .Bold } else { .Italic }
+    .Some(Span { outer: (i, close + n), inner: (i + n, close), style })
+}
+
+pub fn spans(raw: str) -> Vec<Span> {
+    let out: Vec<Span> = []
+    let i: u64 = 0
+    while i < raw.len() {
+        let c = raw.byte(i)
+        let found: Option<Span> = if c == '[' {
+            if wiki_span(raw, i) is .Some(s) { .Some(s.clone()) } else { link_span(raw, i) }
+        } else if c == '#' {
+            tag_span(raw, i)
+        } else if c == '*' || c == '`' || c == '~' {
+            marked_span(raw, i)
+        } else {
+            .None
+        }
+        if move found is .Some(s) {
+            i = s.outer.1
+            out.push(s)
+        } else {
+            i += 1
+        }
+    }
+    out
+}

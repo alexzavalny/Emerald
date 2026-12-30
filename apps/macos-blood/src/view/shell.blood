@@ -1,0 +1,154 @@
+/// The window: where every part goes, and what the note asks of the app.
+namespace emerald
+
+/// Runs the whole interface once.
+pub fn App.run(mut a: App, mut g: Gui) needs { Mac, std.sys.Fs, std.sys.Clock } {
+    a.now = g.now
+    a.shortcuts(mut g)
+    a.poll_image()
+    a.layout(mut g)
+    if a.panel.is_some() { a.show_panel(mut g) } else if a.picker.is_some() { a.show_picker(mut g) } else if a.dialog is .Some(kind) { a.show_dialog(mut g, kind) }
+    g.draw_hint()
+}
+
+fn App.layout(mut a: App, mut g: Gui) needs { Mac, std.sys.Fs, std.sys.Clock } {
+    let r = ui.Rect.new(0.0, 0.0, g.size.w, g.size.h)
+    let left_w: f32 = if r.w > 1100.0 { 242.0 } else { 216.0 }
+    // The width right of the sidebar once the slide ends.
+    let room = if a.prefs.hide_left { r.w } else { r.w - left_w - 1.0 }
+    let details = !a.prefs.hide_right && room >= 750.0
+    let side_w: f32 = if room >= 1000.0 { 254.0 } else { 224.0 }
+    let left_shown = g.glide(id("slide sidebar"), !a.prefs.hide_left, 0.2)
+    let side_shown = g.glide(id("slide details"), details, 0.2)
+    if left_shown > 0.0 {
+        let left = ui.Rect.new(-left_w * (1.0 - left_shown), 0.0, left_w, r.h)
+        g.fill(left, if a.prefs.solid_sidebar { g.c.side } else { over(ui.Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }, g.c.side, 0.55) }, 0.0)
+        g.clipped(left) { mut g => a.sidebar(mut g, left) }
+        r = rest(r, left.right(), 0.0)
+    }
+    g.fill(r, g.c.bg, 0.0)
+    if left_shown > 0.0 {
+        g.line((r.x, r.y), (r.x, r.bottom()), g.c.line)
+        r = rest(r, r.x + 1.0, r.y)
+    }
+    let top = ui.Rect.new(r.x, r.y, r.w, 50.0)
+    g.clipped(top) { mut g => a.toolbar(mut g, top, left_shown) }
+    g.line((top.x, top.bottom()), (top.right(), top.bottom()), g.c.line)
+    r = rest(r, r.x, top.bottom() + 1.0)
+    if !a.error.is_empty() && a.dialog.is_none() {
+        a.error_bar(mut g, ui.Rect.new(r.x, r.y, r.w, 38.0))
+        r = rest(r, r.x, r.y + 38.0)
+    }
+    if a.active_query.is_some() {
+        a.show_query(mut g, inset(r, 26.0, 20.0))
+        return
+    }
+    if a.active_image is .Some(open) {
+        if open.1 is .Some(.Shown { image, w, h }) {
+            let area = inset(r, 26.0, 26.0)
+            let k = std.num.min(std.num.min(area.w / w, area.h / h), 1.0)
+            let (cx, cy) = mid(area)
+            g.picture(around(cx, cy, w * k, h * k), image, 10.0)
+        }
+        return
+    }
+    if (!a.graph && a.prefs.current.is_empty()) || a.idx.notes.is_empty() {
+        a.empty_state(mut g, r)
+        return
+    }
+    a.status(mut g, ui.Rect.new(r.x, r.bottom() - 31.0, r.w, 31.0))
+    r = ui.Rect.new(r.x, r.y, r.w, r.h - 32.0)
+    if a.graph {
+        if a.graph_view.draw(mut g, r, true) is .Note(path) { let _ = a.open(path, true) }
+        return
+    }
+    let side_now = 224.0 + 30.0 * g.glide(id("details width"), side_w > 230.0, 0.2)
+    if side_shown > 0.0 {
+        let side = ui.Rect.new(r.right() - side_now * side_shown, r.y, side_now, r.h)
+        g.fill(side, g.c.shade(0x15181d, 0xfafbfc), 0.0)
+        g.clipped(side) { mut g => a.inspector(mut g, side) }
+        g.line((side.x, side.y), (side.x, side.bottom()), g.c.line)
+        r = ui.Rect.new(r.x, r.y, side.x - 1.0 - r.x, r.h)
+    }
+    // A click in the details can close or change the note.
+    if !a.shows_note() {
+        g.redo = true
+        return
+    }
+    if a.editor.jump.is_some() && a.editor.source.is_some() { a.editor.toggle_source() }
+    // The note takes its final width at once, so text wraps once instead of on every frame.
+    if details { room -= side_w + 1.0 }
+    let page = ui.Rect.new((r.x + r.w / 2.0 - room / 2.0).round(), r.y, room, r.h)
+    let at = Place { root: a.prefs.root.clone(), path: a.prefs.current.clone() }
+    let action = a.editor.show(mut g, r, page, at, a.idx, mut a.live, mut a.pictures)
+    if action is .Some(what) { a.act(mut g, what) }
+}
+
+fn rest(r: ui.Rect, x: f32, y: f32) -> ui.Rect { ui.Rect.new(x, y, std.num.max(r.right() - x, 0.0), std.num.max(r.bottom() - y, 0.0)) }
+
+fn App.act(mut a: App, mut g: Gui, action: Action) needs { Mac, std.sys.Fs, std.sys.Clock } {
+    match action {
+        .PickLive { block, provider } => {
+            a.picker = .Some(Picker { provider, path: a.prefs.current.clone(), block, original: a.editor.doc.blocks[block].clone(), changed: g.now })
+            if !a.live.ready(provider) { a.panel = .Some(Panel.movie_settings()) }
+        }
+        .MovieSettings => a.panel = .Some(Panel.movie_settings())
+        .Generate(i) => a.panel = .Some(Panel.generate(a.prefs.current, i, a.editor.doc.blocks[i]))
+        .Link(s) => a.follow(s)
+        .Rename => a.prompt(.Rename, "")
+        .PickImage(range) => {
+            let file = choose_picture() ?? return
+            try {
+                let path = a.editor.insert_image(a.prefs.root, a.prefs.current, range, file)?
+                a.idx.insert_image(path)
+                a.rebuild()
+            } catch {
+                emerald.core.Fail { message, .. } => a.error = "Couldn’t add image. ${message}"
+            }
+        }
+    }
+    g.again = true
+}
+
+fn App.error_bar(mut a: App, mut g: Gui, bar: ui.Rect) needs { Mac } {
+    g.fill(bar, g.c.shade(0x392327, 0xfbe6e4), 0.0)
+    let right = bar.right()
+    let cy = bar.y + 19.0
+    g.text_to(bar.x + 14.0, cy, if a.failed { right - 193.0 } else { right - 45.0 }, a.error, font(15.0), g.c.red)
+    if a.failed {
+        if g.button(id("save copy"), around(right - 132.0, cy, 101.0, 28.0), "Save copy", g.c.mint).clicked { a.prompt(.Copy, "") }
+        if g.button(id("reload note"), around(right - 41.0, cy, 72.0, 28.0), "Reload", g.c.hover).clicked { a.prompt(.Reload, "") }
+    } else if g.tool(id("dismiss"), right - 20.0, cy, "close", "Dismiss", g.c.muted).clicked {
+        a.error = ""
+    }
+}
+
+fn App.empty_state(mut a: App, mut g: Gui, r: ui.Rect) needs { Mac } {
+    let (cx, cy) = mid(r)
+    let empty = a.idx.notes.is_empty()
+    g.text_mid(cx, cy - 16.0, if a.scanning { "Opening vault…" } else if empty { "Your vault is empty" } else { "Open a note" }, bold(26.0), g.c.text)
+    if a.scanning { return }
+    if empty {
+        if g.button(id("first note"), around(cx, cy + 38.0, 148.0, 39.0), "New note", g.c.mint).clicked { a.prompt(.New, "") }
+    } else if g.button(id("find note"), around(cx, cy + 38.0, 188.0, 39.0), "Search notes   ⌘ K", g.c.mint).clicked {
+        a.prompt(.Search, "")
+    }
+}
+
+fn App.status(a: App, mut g: Gui, r: ui.Rect) needs { Mac } {
+    g.line((r.x, r.y + 0.5), (r.right(), r.y + 0.5), g.c.line)
+    let cy = r.y + r.h / 2.0
+    let busy = a.dirty.is_some()
+    g.icon(r.x + 26.0, cy, 15.0, if a.failed { g.c.red } else { g.c.mint }, if busy { "more" } else { "check" })
+    let _ = g.text(r.x + 40.0, cy, if a.failed { "Unsaved" } else if busy { "Saving…" } else { "Saved" }, font(13.5), g.c.muted)
+    let words = if a.words == 1 { "1 word" } else { "${a.words} words" }
+    let n = a.editor.doc.blocks.len()
+    let info = if a.graph {
+        "${a.idx.notes.len()} notes     •     Scroll to zoom, drag to pan"
+    } else if a.editor.source.is_some() {
+        "${words}      ·      Markdown source"
+    } else {
+        "${n} ${if n == 1 { "block" } else { "blocks" }}      ·      ${words}      ·      Markdown"
+    }
+    let _ = g.text_right(r.right() - 20.0, cy, info, font(13.5), g.c.muted)
+}

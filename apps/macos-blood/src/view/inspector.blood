@@ -1,0 +1,106 @@
+/// The details of the open note: its graph, outline and backlinks.
+namespace emerald
+
+/// A heading with an icon. Returns the middle of its line.
+fn details_head(mut g: Gui, x: f32, y: f32, label: str, icon: str) -> f32 needs { Mac } {
+    g.icon(x + 9.0, y + 16.0, 17.0, g.c.muted, icon)
+    let _ = g.text(x + 28.0, y + 16.0, label, bold(16.5), g.c.text)
+    y + 16.0
+}
+
+fn App.inspector(mut a: App, mut g: Gui, side: ui.Rect) needs { Mac, std.sys.Fs } {
+    let view = inset(side, 19.0, 0.0)
+    g.scroll(id("details"), view) { mut g, top =>
+        let r = ui.Rect.new(view.x, view.y, view.w - g.gutter(id("details")), view.h)
+        let y = top + 17.0
+        let cy = details_head(mut g, r.x, y, "Local graph", "graph")
+        let expand = g.tool(id("open graph"), r.right() - 10.0, cy, "expand", "Open graph", g.c.muted).clicked
+        y += 42.0
+        let pick = a.graph_view.draw(mut g, ui.Rect.new(r.x, y, r.w, 154.0), false)
+        y += 175.0
+        g.line((r.x, y + 0.5), (r.right(), y + 0.5), g.c.line)
+        y = a.outline(mut g, r, y + 15.0)
+        g.line((r.x, y + 0.5), (r.right(), y + 0.5), g.c.line)
+        let link = a.backlink_list(mut g, r, y + 15.0)
+        let target = link.1
+        if pick is .Note(path) { target = .Some(path.clone()) }
+        if expand || pick is .Expand { a.toggle_graph() } else if target is .Some(path) { let _ = a.open(path, true) }
+        link.0
+    }
+}
+
+fn App.outline(mut a: App, mut g: Gui, r: ui.Rect, top: f32) -> f32 needs { Mac } {
+    let _ = details_head(mut g, r.x, top, "Outline", "outline")
+    let y = top + 39.0
+    let current: Option<u64> = .None
+    for i in 0..a.editor.doc.blocks.len() { if i <= a.editor.caret.block && a.editor.doc.blocks[i].kind() is .Heading(_) { current = .Some(i) } }
+    let any = false
+    let selected: Option<u64> = .None
+    for i in 0..a.editor.doc.blocks.len() {
+        let depth = if a.editor.doc.blocks[i].kind() is .Heading(n) { n } else { continue }
+        let line = ui.Rect.new(r.x, y, r.w, 32.0)
+        let active = if current is .Some(at) { at == i } else { !any }
+        any = true
+        y += 32.0
+        if !g.visible(line) { continue }
+        let label = Inline.of(a.editor.doc.blocks[i]).text
+        let res = g.click(id("outline", i), line)
+        g.name(res, label)
+        if res.hovered { g.fill(line, g.c.hover, 6.0) }
+        g.stroke((r.x + 4.0, line.y), (r.x + 4.0, line.bottom()), 2.0, if active { g.c.mint } else { g.c.line })
+        g.text_to(r.x + 18.0 + (if depth > 2 { depth - 2 } else { 0 }).to_f32() * 10.0, line.y + 16.0, r.right(), label, font(15.0), if active { g.c.mint } else { g.c.body })
+        if res.clicked { selected = .Some(i) }
+    }
+    if selected is .Some(i) { a.editor.jump_to(i) }
+    if !any {
+        let _ = g.text(r.x, y + 14.5, "No headings yet", font(15.0), g.c.muted)
+        y += 29.0
+    }
+    y + 20.0
+}
+
+/// Returns the bottom, and the note that was clicked.
+fn App.backlink_list(a: App, mut g: Gui, r: ui.Rect, top: f32) -> (f32, Option<str>) needs { Mac } {
+    let cy = details_head(mut g, r.x, top, "Backlinks", "link")
+    g.fill(around(r.right() - 12.0, cy, 24.0, 20.0), g.c.hover, 5.0)
+    g.text_mid(r.right() - 12.0, cy, "${a.backlinks.len()}", font(14.0), g.c.body)
+    let y = top + 41.0
+    if a.backlinks.is_empty() {
+        let _ = g.text(r.x, y + 14.0, "No incoming links", font(15.0), g.c.muted)
+        return (y + 28.0, .None)
+    }
+    let target: Option<str> = .None
+    for i in 0..a.backlinks.len() {
+        let path = a.backlinks[i].0.clone()
+        let block = emerald.core.Block.parse(a.backlinks[i].1)
+        let job = Inline.new(block.label().to_owned()).cell_job(false, g.c)
+        job.line = 20.0
+        for k in 0..job.runs.len() {
+            job.runs[k].format.face = if job.runs[k].format.face.is_italic() { font(14.5).italic() } else { font(14.5) }
+            job.runs[k].format.under = .None
+            if job.runs[k].format.color != g.c.mint { job.runs[k].format.color = g.c.muted }
+        }
+        let t = g.layout(job.clone(), r.w - 2.0)
+        while t.rows.len() > 2 {
+            // The ellipsis takes the place of the last word when it does not fit.
+            let end = t.rows[1].end
+            let last = emerald.core.cut_last(job.text[..end].trim(), " ")
+            job.shorten(if job.text.ends_with("…") && last is .Some(parts) { parts.0.len() + 1 } else { end })
+            g.keep(t)
+            t = g.layout(job.clone(), r.w - 2.0)
+        }
+        let h = std.num.min(t.height, 40.0)
+        let line = ui.Rect.new(r.x, y, r.w, h + 40.0)
+        let res = g.click(id("backlink", i), line)
+        g.name(res, path)
+        if res.hovered { g.fill(line, g.c.hover, 6.0) }
+        g.icon(r.x + 9.0, y + 12.0, 15.0, g.c.muted, "file")
+        g.text_to(r.x + 24.0, y + 12.0, r.right(), emerald.core.title(path).to_owned(), bold(15.0), g.c.body)
+        // Two rows of the line that links here.
+        g.clipped(ui.Rect.new(r.x, y + 27.0, r.w, h)) { mut g => g.galley(r.x, y + 27.0, t) }
+        g.keep(t)
+        if res.clicked { target = .Some(path.clone()) }
+        y += h + 45.0
+    }
+    (y, target)
+}

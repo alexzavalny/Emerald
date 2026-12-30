@@ -1,0 +1,157 @@
+/// Keeps links pointing at the same notes and files when something moves.
+namespace emerald.core
+
+pub struct Moved {
+    /// The new path and text of every note whose links changed.
+    pub updated: Vec<(str, str)> = [],
+    /// Notes left alone because their file no longer matches the index.
+    pub skipped: u64 = 0,
+}
+
+struct Move { old: str, new: str, is_dir: bool }
+
+struct Edit { path: str, before: str, text: str }
+
+fn Move.path(m: Move, path: str) -> str {
+    let rest = after(path, m.old) ?? return path.clone()
+    if rest.is_empty() || (m.is_dir && rest.starts_with("/")) { "${m.new}${rest}" } else { path.clone() }
+}
+
+/// Moves an item, or trashes it without `new`, then rewrites the links the move would break.
+/// The index itself still describes the vault before the move.
+pub fn Index.move_item(idx: Index, root: str, old: str, new: Option<str>, is_dir: bool) -> Moved needs { std.sys.Fs, std.sys.Clock } fails { Fail } {
+    let edits: Vec<Edit> = if new is .Some(path) { idx.relink(root, Move { old: old.clone(), new: path.clone(), is_dir }) } else { [] }
+    move_file(root, old, new, is_dir)?
+    let moved = Moved {}
+    for e in edits {
+        let saved = try { replace(checked(root, e.path)?, std.bytes.of_str(e.text), .Some(e.before.clone()))?; true } catch { Fail { .. } => false }
+        if saved { moved.updated.push((e.path.clone(), e.text.clone())) } else { moved.skipped += 1 }
+    }
+    moved
+}
+
+fn Index.relink(idx: Index, root: str, change: Move) -> Vec<Edit> needs { std.sys.Fs } {
+    let later = Index {}
+    for note in idx.notes {
+        let path = change.path(note.path)
+        later.names.push_entry(std.text.lower(title(path)), path)
+    }
+    let out: Vec<Edit> = []
+    for note in idx.notes {
+        let dest = change.path(note.path)
+        let text = rewrite(note.text) { link, wiki =>
+            let found = idx.note_link(later, change, note.path, dest, link, wiki)
+            if found.is_some() || wiki { found } else { file_link(root, change, note.path, dest, link) }
+        }
+        let cover: Option<str> = if note.properties.cover() is .Some(c) { file_link(root, change, note.path, dest, c) } else { .None }
+        if cover is .Some(c) { text = .Some(with_cover(text ?? note.text, note.properties.lines(), unescape(c))) }
+        if move text is .Some(t) { out.push(Edit { path: dest, before: note.text.clone(), text: t }) }
+    }
+    out
+}
+
+fn Index.note_link(idx: Index, later: Index, change: Move, from: str, dest: str, link: str, wiki: bool) -> Option<str> {
+    let target = wiki_target(link)
+    let name = unescape(target.to_owned())
+    let note = change.path((idx.resolve(from, name) ?? return .None).to_owned())
+    if (later.resolve(dest, name) ?? "") == note { return .None }
+    // Prefer the short name. A leading slash singles out a note at the top of the vault.
+    let path = note[..note.len() - 3]
+    let names: Vec<str> = [title(note).to_owned(), path.clone(), "/${path}"]
+    let first: u64 = if name.contains("/") { 1 } else { 0 }
+    for i in first..3 {
+        if (later.resolve(dest, names[i]) ?? "") != note { continue }
+        let new = names[i].clone()
+        if target.ends_with(".md") { new.push(".md") }
+        if !wiki { new = escape(new) }
+        let at = link.find(target) ?? 0
+        return .Some("${link[..at]}${new}${link[at + target.len()..]}")
+    }
+    .None
+}
+
+/// A picture or other file, relative to the note.
+fn file_link(root: str, change: Move, from: str, dest: str, link: str) -> Option<str> needs { std.sys.Fs } {
+    let hash = std.text.find_byte_in(link, 0, link.len(), '#')
+    for end in [link.len(), hash] {
+        let target = link[..end].clone()
+        let file = relative(from, target) ?? return .None
+        let new = change.path(file)
+        let same = if relative(dest, target) is .Some(p) { p == new } else { false }
+        if same || !is_file("${root}/${file}") { continue }
+        return .Some("${escape(path_between(folder(dest), new))}${link[end..]}")
+    }
+    .None
+}
+
+fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    if (try std.sys.Fs.stat(path)) is .Ok(st) { st.kind == .File } else { false }
+}
+
+/// The way from folder `dir` to `file`, with `..` for each step up.
+pub fn path_between(dir: str, file: str) -> str {
+    let up: Vec<str> = [p.clone() for p in dir.split("/") if !p.is_empty()]
+    let parts = file.split("/")
+    let same: u64 = 0
+    while same + 1 < parts.len() && same < up.len() && up[same] == parts[same] { same += 1 }
+    "${std.text.repeat("../", up.len() - same)}${std.text.join(parts.slice(same, parts.len()), "/")}"
+}
+
+/// Replaces only the cover's line, so this also works beside properties too complex to edit.
+fn with_cover(text: str, lines: u64, cover: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    for (from, to) in line_ranges(text) {
+        let line = text[from..to]
+        if i < lines && line.starts_with("cover:") {
+            out.push("cover: ${std.json.encode(cover.clone())}${line[std.text.trim_end_view(line).len()..]}")
+        } else {
+            out.push(line)
+        }
+        i += 1
+    }
+    out
+}
+
+/// Offers the inside of each `[[link]]` and `](link)` outside code to `change`.
+/// Returns nothing when no link changed.
+fn rewrite(text: str, change: |str, bool| -> Option<str>) -> Option<str> {
+    let out = ""
+    let copied: u64 = 0
+    let code = false
+    for (base, stop) in line_ranges(text) {
+        let line = text[base..stop]
+        if is_fence(line) {
+            code = !code
+            continue
+        }
+        if code { continue }
+        let i: u64 = 0
+        while i < line.len() {
+            let c = line.byte(i)
+            if c == '`' {
+                let ticks = run_of(line[i..], '`')
+                let end: Option<u64> = (try line.find_from(line[i..i + ticks], i + ticks)).ok()
+                i = if end is .Some(e) { e + ticks } else { i + ticks }
+                continue
+            }
+            let wiki = std.text.matches_at(line, i, "[[")
+            if !wiki && !std.text.matches_at(line, i, "](") {
+                i += 1
+                continue
+            }
+            i += 2
+            let close = if wiki { "]]" } else { ")" }
+            let end = line.find_from(close, i) ?? continue
+            if change(line[i..end].clone(), wiki) is .Some(new) {
+                out.push(text[copied..base + i])
+                out.push(new)
+                copied = base + end
+            }
+            i = end + close.len()
+        }
+    }
+    if copied == 0 { return .None }
+    out.push(text[copied..])
+    .Some(out)
+}

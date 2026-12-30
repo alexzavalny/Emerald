@@ -1,0 +1,171 @@
+/// Editing tables.
+namespace emerald
+
+fn Bench.table(b: Bench, i: u64) -> emerald.core.Table { b.s.app.editor.doc.blocks[i].table.clone() ?? emerald.core.Table.blank() }
+
+test "a table from the keyboard, with undo, exit and reopening" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Mac } {
+        put("A.md", "")?
+        let t = bench()
+        t.text("/table")
+        t.key(.Enter)
+        assert t.s.app.editor.doc.word_count() == 0
+        t.text("First ")
+        t.text("name")
+        t.key(.Tab)
+        t.text("City")
+        t.key(.Enter)
+        t.text("Rīga")
+        t.key(.Tab, SHIFT)
+        t.text("Anna")
+        t.key(.Enter)
+        t.text("Tom | Tim")
+        t.cmd('z')
+        let table = t.table(0)
+        assert table.rows[0] == ["First name", "City", ""]
+        assert table.rows[1] == ["Anna", "Rīga", ""]
+        assert table.rows[2][0] == ""
+        t.key(letter('z'), CMD_SHIFT)
+        t.key(.Tab)
+        t.key(.Tab)
+        t.key(.Tab)
+        t.text("New row")
+        t.key(.Enter, CMD)
+        t.text("After")
+        let expected = "| First name | City |  |\n| --- | --- | --- |\n| Anna | Rīga |  |\n| Tom \\| Tim |  |  |\n| New row |  |  |\nAfter"
+        assert t.md() == expected
+        t.cmd('s')
+        let t = bench()
+        assert t.md() == expected
+        assert t.s.app.editor.doc.blocks.len() == 2
+        assert t.s.app.words == 11
+        t.cmd('/')
+        assert t.s.app.editor.source == .Some(expected.clone())
+        t.cmd('/')
+        assert t.table(0).rows[2][0] == "Tom | Tim"
+    }
+}
+
+test "pasting cells grows the table in one edit and keeps links" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Mac } {
+        put("A.md", "")?
+        put("B.md", "Note")?
+        let t = bench()
+        t.paste("Name\tCount\r\nTea\t2\r\n")
+        let before = "| Name | Count |\n| --- | --- |\n| Tea | 2 |"
+        assert t.md() == before
+        t.key(.Tab)
+        t.key(.Enter)
+        t.paste("4\t[[B|Source]]\n9\t✓")
+        let expected = "| Name | Count |  |\n| --- | --- | --- |\n| Tea | 4 | [[B\\|Source]] |\n|  | 9 | ✓ |"
+        assert t.md() == expected
+        t.cmd('z')
+        assert t.md() == before
+        t.key(letter('z'), CMD_SHIFT)
+        assert t.md() == expected
+        t.cmd('s')
+        assert t.s.app.idx.backlinks("B.md").len() == 1
+        let t = bench()
+        t.click(780.0, 210.0)
+        assert t.s.app.prefs.current == "B.md"
+    }
+}
+
+test "a table from the pointer: cells, rows, columns and its menu" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Mac } {
+        put("A.md", "| Name | Cost |\n| --- | ---: |\n| Tea | 2 |")?
+        let t = bench()
+        t.click(324.0, 250.0)
+        t.text("Bread")
+        t.click(401.0, 288.0)
+        t.text("Description")
+        assert t.md() == "| Name | Cost | Description |\n| --- | ---: | --- |\n| Tea | 2 |  |\n| Bread |  |  |"
+        t.click(401.0, 209.0)
+        t.cmd('a')
+        t.text("Coffee")
+        t.click(504.0, 209.0)
+        t.click(649.0, 245.0)
+        assert !t.popup()
+        assert t.table(0).delimiters[0] == ":---:"
+        t.click(504.0, 209.0)
+        t.click(608.0, 421.0)
+        assert !t.popup()
+        assert !t.md().contains("Coffee")
+        t.cmd('z')
+        assert t.md().contains("Coffee")
+    }
+}
+
+test "a pasted table and the blocks around it" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Mac } {
+        put("A.md", "")?
+        let t = bench()
+        let source = "Before\n| One |\n| --- |\n| A |\nAfter"
+        t.paste(source)
+        assert t.s.app.editor.doc.blocks.len() == 3
+        t.key(.Home)
+        t.key(.Backspace)
+        assert t.md() == source
+        t.key(.Up, CMD_SHIFT)
+        assert t.md() == "| One |\n| --- |\n| A |\nBefore\nAfter"
+        t.cmd('z')
+        assert t.md() == source
+        t.s.app.editor.zoom_in(1)
+        t.run()
+        assert t.s.app.editor.visible() == (1, 2)
+    }
+}
+
+test "one click makes a table, and a wide one follows the caret" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Mac } {
+        put("A.md", "")?
+        let t = bench()
+        t.click(937.0, 151.0)
+        assert t.kind(0) is .Table
+        t.paste("A\tB\tC\tD\tE\tF\tG\tH\tI\tJ")
+        for _ in 0..9u64 { t.key(.Tab) }
+        let at = t.find("J")[0]
+        assert at.0 > 790.0 && at.0 < 980.0
+        t.s.inbox.push(Input { event: .Text("Last") })
+        t.s.inbox.push(Input { event: .Key { key: .Tab, mods: NONE } })
+        t.s.inbox.push(Input { event: .Text("First") })
+        for _ in 0..4u64 { t.run() }
+        assert t.table(0).rows[0][9] == "Last"
+        assert t.table(0).rows[1][0] == "First"
+        t.click(350.0, 250.0)
+        t.text("Visible")
+        assert t.table(0).rows[2][0] == "Visible"
+    }
+}
+
+test "the block menu adds a table below a paragraph" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Mac } {
+        put("A.md", "Before\nAfter")?
+        let t = bench()
+        t.click(275.0, 152.0)
+        t.click(336.0, 429.0)
+        assert t.s.app.editor.doc.blocks.len() == 3
+        assert t.kind(1) is .Table
+        t.text("Header")
+        t.key(.Enter, CMD)
+        t.text("New text")
+        assert t.md().starts_with("Before\n| Header |")
+        assert t.md().ends_with("\nNew text\nAfter")
+        for _ in 0..4u64 { t.cmd('z') }
+        assert t.md() == "Before\nAfter"
+    }
+}
+
+test "a right click removes a column and shuts the menu" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Mac } {
+        put("A.md", "| A | B | C | D |\n| --- | --- | --- | --- |\n| a | b | c | d |\n| 1 | 2 | 3 | 4 |")?
+        let t = bench()
+        t.press(888.0, 212.0, .Right)
+        assert t.popup()
+        t.click(1050.0, 451.0)
+        assert t.table(0).columns() == 3
+        assert !t.popup()
+        t.cmd('z')
+        assert t.table(0).columns() == 4
+    }
+}

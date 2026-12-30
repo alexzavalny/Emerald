@@ -1,0 +1,163 @@
+/// The YAML block at the top of a note. Edits patch single lines and never rewrite the document.
+namespace emerald.core
+
+@derive(Eq)
+pub struct Field { pub key: str, pub value: str }
+
+@derive(Eq)
+pub struct Properties {
+    raw: str = "",
+    /// Sorted by key.
+    pub fields: Vec<Field> = [],
+    /// Set when the YAML is too complex to edit line by line.
+    pub locked: bool = false,
+}
+
+fn number_text(x: f64) -> str {
+    let s = ""
+    s.push_f64_shortest(x)
+    s
+}
+
+fn scalar_text(doc: yaml.Doc, id: yaml.NodeId) -> Option<str> {
+    match doc.kind(id) {
+        .Scalar => {
+            let text = doc.as_str(id) ?? return .None
+            if doc.scalar_style(id) != .Plain { return if text.contains("\n") || text.contains("\r") { .None } else { .Some(text) } }
+            if doc.is_null(id) { return .Some("") }
+            if doc.as_bool(id) is .Some(b) { return .Some(if b { "true" } else { "false" }) }
+            if doc.as_i64(id) is .Some(n) { return .Some("${n}") }
+            if doc.as_f64(id) is .Some(n) { return .Some(number_text(n)) }
+            if text.contains("\n") { .None } else { .Some(text) }
+        }
+        .Seq => {
+            let items: Vec<str> = []
+            for i in 0..doc.child_count(id) {
+                let item = doc.at(id, i) ?? return .None
+                if doc.kind(item) != .Scalar || !is_text(doc, item) { return .None }
+                items.push(doc.as_str(item) ?? return .None)
+            }
+            .Some(std.json.encode(items))
+        }
+        .Doc | .Map | .Alias => .None
+    }
+}
+
+fn is_text(doc: yaml.Doc, id: yaml.NodeId) -> bool {
+    doc.scalar_style(id) != .Plain || (!doc.is_null(id) && doc.as_bool(id).is_none() && doc.as_f64(id).is_none())
+}
+
+pub fn valid_key(key: str) -> bool {
+    if key.is_empty() || std.text.trim_view(key).len() != key.len() { return false }
+    for c in key.chars() {
+        if !std.text.is_alphanumeric(std.text.Char(c)) && c != ' ' && c != '_' && c != '-' { return false }
+    }
+    let doc = yaml.parse(key) ?? return false
+    let root = doc.root_id() ?? return false
+    doc.kind(root) == .Scalar && is_text(doc, root) && (doc.as_str(root) ?? "") == key
+}
+
+fn row_value(row: str, key: str) -> Option<str> {
+    let doc = yaml.parse(row) ?? return .None
+    let root = doc.root_id() ?? return .None
+    if doc.kind(root) != .Map { return .None }
+    scalar_text(doc, doc.get(root, key) ?? return .None)
+}
+
+fn is_mapping(text: str) -> bool {
+    let doc = yaml.parse(text) ?? return false
+    let root = doc.root_id() ?? return true
+    doc.kind(root) == .Map || (doc.kind(root) == .Scalar && doc.is_null(root))
+}
+
+fn is_comment(line: str) -> bool { std.text.trim_start_view(line).starts_with("#") }
+
+/// Splits a note into its properties and the byte offset where its body starts.
+pub fn Properties.split(text: str) -> (Properties, u64) {
+    let start: u64 = if text.starts_with("---\n") { 4 } else if text.starts_with("---\r\n") { 5 } else { return (Properties {}, 0) }
+    let at = start
+    while at < text.len() {
+        let next = std.num.min(std.text.find_byte_in(text, at, text.len(), '\n') + 1, text.len())
+        if std.text.trim_end_view(text[at..next]) == "---" {
+            return if read_fields(text[start..at].clone(), text[..next].clone()) is .Some(p) { (p.clone(), next) } else { (Properties {}, 0) }
+        }
+        at = next
+    }
+    (Properties {}, 0)
+}
+
+fn read_fields(contents: str, raw: str) -> Option<Properties> {
+    let p = Properties { raw: raw.clone() }
+    let lines = std.text.lines_views(contents)
+    let empty = std.text.trim_view(contents).is_empty()
+    let known = lines.find_index { l => l.contains(":") || is_comment(l) }
+    if !empty && known.is_none() { return .None }
+    // Only patch unambiguous single-line fields.
+    for row in lines {
+        if std.text.trim_view(row).is_empty() || is_comment(row) { continue }
+        let key = if cut(row, ":") is .Some(parts) { parts.0.to_owned() } else { "" }
+        if !valid_key(key) || p.get(key).is_some() {
+            p.locked = true
+            continue
+        }
+        if row_value(row, key) is .Some(value) { p.fields.push(Field { key, value: value.clone() }) } else { p.locked = true }
+    }
+    p.fields.sort_by { a, b => a.key.cmp(b.key) }
+    if !empty && !is_mapping(contents) { p.locked = true }
+    .Some(p)
+}
+
+pub fn Properties.get(p: Properties, key: str) -> Option<view str> from { p } {
+    for f in p.fields { if f.key == key { return .Some(f.value[..]) } }
+    .None
+}
+
+/// The picture above the title. Any other use of the name stays an ordinary property.
+pub fn Properties.cover(p: Properties) -> Option<view str> from { p } {
+    let path = p.get("cover") ?? return .None
+    if is_image(path) && !path.contains(":") { .Some(path) } else { .None }
+}
+
+pub fn Properties.lines(p: Properties) -> u64 { std.text.lines_views(p.raw).len() }
+
+pub fn Properties.is_empty(p: Properties) -> bool { p.raw.is_empty() }
+
+pub fn Properties.join(p: Properties, body: str, crlf: bool) -> str {
+    let out = p.raw.clone()
+    if !body.is_empty() && !out.is_empty() && !out.ends_with("\n") { out.push(if crlf { "\r\n" } else { "\n" }) }
+    out.push(body)
+    out
+}
+
+/// A value as YAML: numbers, booleans and lists stay bare, anything else becomes a quoted string.
+fn encode_value(value: str) -> str {
+    let bare = value == "true" || value == "false" || (try std.json.decode<f64>(value)).is_ok() || (try std.json.decode<Vec<str>>(value)).is_ok()
+    if bare { value.clone() } else { std.json.encode(value.clone()) }
+}
+
+pub fn Properties.set(mut p: Properties, key: str, value: Option<str>, crlf: bool) {
+    if p.locked || !valid_key(key) { return }
+    let nl = if crlf { "\r\n" } else { "\n" }
+    let row = if value is .Some(v) { "${key}: ${encode_value(v)}${nl}" } else { "" }
+    let out = "---${nl}"
+    let found = false
+    let first = true
+    for (from, to) in line_ranges(p.raw) {
+        let line = p.raw[from..to]
+        if first {
+            first = false
+            continue
+        }
+        if std.text.trim_end_view(line) == "---" { break }
+        let mine = if cut(line, ":") is .Some(parts) { parts.0 == key } else { false }
+        if mine { found = true }
+        out.push(if mine { row[..] } else { line })
+    }
+    if !found { out.push(row) }
+    if out.len() == 3 + nl.len() {
+        p = Properties {}
+        return
+    }
+    out.push("---${nl}")
+    p = Properties.split(out).0
+}

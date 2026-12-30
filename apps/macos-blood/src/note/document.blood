@@ -1,0 +1,284 @@
+/// The blocks of a note and their history.
+namespace emerald
+
+/// The blocks a note can turn a line into: label, marker, symbol.
+pub fn block_types() -> Vec<(str, str, str)> {
+    [
+        ("Text", "", "T"), ("Heading 1", "# ", "H1"), ("Heading 2", "## ", "H2"), ("Heading 3", "### ", "H3"),
+        ("To-do list", "- [ ] ", "☑"), ("Table", "table", "table"), ("Image", "![", "image"), ("Bulleted list", "- ", "•"),
+        ("Numbered list", "1. ", "1."), ("Quote", "> ", "“"), ("Code block", "```", "<>"), ("Divider", "---", "—"),
+    ]
+}
+
+/// A block and a byte offset in its visible text, or the row-major cell in a table.
+@derive(Copy, Eq, Show)
+pub struct Caret { pub block: u64 = 0, pub at: u64 = 0 }
+
+pub fn caret(block: u64, at: u64) -> Caret { Caret { block, at } }
+
+struct Change { from: u64, to: u64, blocks: Vec<emerald.core.Block>, cursor: Caret }
+
+pub struct Document {
+    pub blocks: Vec<emerald.core.Block>,
+    pub crlf: bool = false,
+    pub properties: emerald.core.Properties,
+    undo: Vec<Change> = [],
+    redo: Vec<Change> = [],
+    /// The block being typed in, and when.
+    typing: Option<(u64, f64)> = .None,
+}
+
+pub fn Document.new(text: str) -> Document {
+    let crlf = text.contains("\r\n") && text.count("\n") == text.count("\r\n")
+    let (properties, at) = emerald.core.Properties.split(text)
+    let rest = text[at..].clone()
+    let body = if crlf { rest.replace("\r\n", "\n") } else { rest }
+    Document { blocks: emerald.core.parse(body), crlf, properties }
+}
+
+fn is_blank(b: emerald.core.Block) -> bool { b.text.is_empty() && b.prefix.trim().is_empty() }
+
+/// Blocks that never join a neighboring line.
+pub fn is_closed(k: emerald.core.Kind) -> bool { k is .Table | .Live | .Image | .Divider | .Code }
+
+/// Blocks without text to put a caret in.
+pub fn is_solid(k: emerald.core.Kind) -> bool { k is .Live | .Image | .Divider }
+
+/// The end of a block and everything under it.
+pub fn Document.subtree(d: Document, root: u64) -> u64 {
+    let end = root + 1
+    if d.blocks[root].kind() is .Heading(level) {
+        while end < d.blocks.len() {
+            if d.blocks[end].kind() is .Heading(n) && n <= level { break }
+            end += 1
+        }
+        return end
+    }
+    let depth = d.blocks[root].indent().len()
+    for i in root + 1..d.blocks.len() {
+        if d.blocks[i].indent().len() > depth { end = i + 1 } else if !is_blank(d.blocks[i]) { break }
+    }
+    end
+}
+
+pub fn Document.block_at_line(d: Document, line: u64) -> Option<u64> {
+    let skip = d.properties.lines()
+    if line < skip { return .None }
+    let left = line - skip
+    for i in 0..d.blocks.len() {
+        let lines = 1 + d.blocks[i].text.count("\n")
+        if left < lines { return .Some(i) }
+        left -= lines
+    }
+    .None
+}
+
+/// The block that a link's `#fragment` names.
+pub fn Document.anchor(d: Document, fragment: str) -> Option<u64> {
+    if emerald.core.after(fragment, "^") is .Some(id) {
+        return d.blocks.find_index { b => if b.reference() is .Some(r) { r.1 == id } else { false } }
+    }
+    let heading = fragment.replace("%20", " ").lower()
+    d.blocks.find_index { b => b.kind() is .Heading(_) && b.label().lower() == heading }
+}
+
+/// The end of what folding a block hides. A trailing blank line alone does not count.
+pub fn Document.fold_end(d: Document, i: u64) -> u64 {
+    if is_blank(d.blocks[i]) { return i + 1 }
+    let end = d.subtree(i)
+    for j in i + 1..end { if !is_blank(d.blocks[j]) { return end } }
+    i + 1
+}
+
+pub fn Document.folds(d: Document) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for i in 0..d.blocks.len() { if d.blocks[i].folded && d.fold_end(i) > i + 1 { out.push((i, d.blocks[i].fold_key())) } }
+    out
+}
+
+/// Folds blocks again after the text changed elsewhere. It takes the nearest identical parent, and
+/// never hides another section that only took the same place.
+pub fn Document.restore_folds(mut d: Document, folds: [(u64, u64)]) {
+    if folds.is_empty() { return }
+    let parents: Vec<(u64, u64)> = []
+    for i in 0..d.blocks.len() {
+        let key = d.blocks[i].fold_key()
+        let wanted = folds.find_index { f => f.1 == key }
+        if wanted.is_some() && d.fold_end(i) > i + 1 { parents.push((i, key)) }
+    }
+    for (at, key) in folds {
+        let best: Option<u64> = .None
+        for j in 0..parents.len() {
+            if parents[j].1 != key { continue }
+            if best is .Some(b) && apart(parents[b].0, at) <= apart(parents[j].0, at) { continue }
+            best = .Some(j)
+        }
+        if best is .Some(j) {
+            let i = parents[j].0
+            let _ = parents.remove(j) ?? (0, 0)
+            d.blocks[i].folded = true
+        }
+    }
+}
+
+fn apart(a: u64, b: u64) -> u64 { if a > b { a - b } else { b - a } }
+
+/// The `^id` of a block, which it gets from `seed` when it has none.
+pub fn Document.reference_block(mut d: Document, i: u64, seed: u32) -> str {
+    let b = d.blocks[i].clone()
+    if b.reference() is .Some(r) { return r.1.to_owned() }
+    let n = seed
+    while d.anchor("^${hex8(n)}").is_some() { n = std.u32.wrapping_add(n, 1) }
+    let id = hex8(n)
+    b.text.push(" ^${id}")
+    d.change(i, i + 1, [b], caret(i, 0))
+    id
+}
+
+fn hex8(n: u32) -> str {
+    let out = ""
+    for i in 0..8u32 {
+        let digit = ((n >> (28 - i * 4)) & 15).to_u64()
+        out.push("0123456789abcdef"[digit..digit + 1])
+    }
+    out
+}
+
+fn words(s: str) -> u64 { s.split_whitespace().len() }
+
+pub fn Document.word_count(d: Document) -> u64 {
+    let n: u64 = 0
+    for b in d.blocks {
+        if b.table is .Some(t) {
+            for row in t.rows { for cell in row { n += words(cell) } }
+        } else {
+            n += words(b.prefix) + words(b.text)
+        }
+    }
+    n
+}
+
+pub fn Document.markdown(d: Document) -> str {
+    let s = emerald.core.markdown(d.blocks)
+    d.properties.join(if d.crlf { s.replace("\n", "\r\n") } else { s }, d.crlf)
+}
+
+fn Document.apply(mut d: Document, move c: Change, cursor: Caret) -> Change {
+    let count = c.blocks.len()
+    let old: Vec<emerald.core.Block> = []
+    let kept: Vec<emerald.core.Block> = []
+    let tail: Vec<emerald.core.Block> = []
+    let i: u64 = 0
+    for b in move std.mem.replace(mut d.blocks, []) {
+        if i < c.from { kept.push(b) } else if i < c.to { old.push(b) } else { tail.push(b) }
+        i += 1
+    }
+    kept.append_move(c.blocks)
+    kept.append_move(tail)
+    d.blocks = kept
+    Change { from: c.from, to: c.from + count, blocks: old, cursor }
+}
+
+/// Takes back the last change, or makes it again. Returns where the caret goes.
+pub fn Document.undo(mut d: Document, redo: bool, cursor: Caret) -> Option<Caret> {
+    d.typing = .None
+    let last: Option<Change> = if redo { try d.redo.pop() } else { try d.undo.pop() }
+    if move last is .Some(change) {
+        let pos = change.cursor
+        let reverse = d.apply(change, cursor)
+        if redo { d.undo.push(reverse) } else { d.redo.push(reverse) }
+        return .Some(pos)
+    }
+    .None
+}
+
+/// Replaces the blocks `from..to` as one step of the history.
+pub fn Document.change(mut d: Document, from: u64, to: u64, move blocks: Vec<emerald.core.Block>, cursor: Caret) {
+    d.typing = .None
+    let back = d.apply(Change { from, to, blocks, cursor }, cursor)
+    d.redo = []
+    if d.undo.len() >= 256 { let _ = (try d.undo.remove(0)).ok() }
+    d.undo.push(back)
+}
+
+pub fn Document.end_typing(mut d: Document) { d.typing = .None }
+
+/// Changes one block. Fast typing in the same block stays one step of the history.
+pub fn Document.edit(mut d: Document, i: u64, move block: emerald.core.Block, pos: u64, now: f64) {
+    let same = if d.typing is .Some(t) { t.0 == i && now - t.1 < 0.65 } else { false }
+    if same { d.blocks[i] = block } else { d.change(i, i + 1, [block], caret(i, pos)) }
+    d.typing = .Some((i, now))
+}
+
+/// Splits a block at the selection. `child` is the indentation of a first child, if it gets one.
+pub fn Document.split(mut d: Document, i: u64, from: u64, to: u64, child: Option<str>) -> Caret {
+    let b = d.blocks[i].clone()
+    let cursor = caret(i, from)
+    let label = b.label().to_owned()
+    let inline = Inline.of(b)
+    let right = inline.slice(label, to, inline.text.len())
+    b.text = "${inline.slice(label, 0, from)}${b.text[label.len()..]}"
+    if child.is_none() && b.text.is_empty() && right.is_empty() && !b.prefix.is_empty() {
+        d.change(i, i + 1, [emerald.core.Block {}], cursor)
+        return caret(i, 0)
+    }
+    let next = emerald.core.Block { prefix: child.clone() ?? b.next_prefix(), text: right }
+    d.change(i, i + 1, [b, next], cursor)
+    caret(i + 1, 0)
+}
+
+/// Joins a block to the one before.
+pub fn Document.merge(mut d: Document, i: u64) -> Caret {
+    let b = d.blocks[i - 1].clone()
+    let empty = emerald.core.Block {}
+    // A paragraph at the edge of a table must never become part of its last cell.
+    if is_closed(b.kind()) {
+        let end = if b.table is .Some(t) { t.rows.len() * t.columns() } else { Inline.of(b).text.len() }
+        if d.blocks[i] == empty { d.change(i, i + 1, [], caret(i, 0)) }
+        return caret(i - 1, end)
+    }
+    if is_closed(d.blocks[i].kind()) && b != empty { return caret(i, 0) }
+    let pos = Inline.of(b).text.len()
+    if b.text.is_empty() && b.prefix.is_empty() { b = d.blocks[i].clone() } else { b.text.push(d.blocks[i].text) }
+    d.change(i - 1, i + 1, [b], caret(i, 0))
+    caret(i - 1, pos)
+}
+
+/// Moves blocks so that they start at `to`.
+pub fn Document.move_range(mut d: Document, from: u64, end: u64, to: u64) {
+    if from == to { return }
+    let n = end - from
+    let first = std.num.min(from, to)
+    let last = std.num.max(from, to) + n
+    let moved = [b.clone() for b in d.blocks[from..end]]
+    let items: Vec<emerald.core.Block> = []
+    if to < from {
+        items.append_move(moved)
+        items.append_move([b.clone() for b in d.blocks[to..from]])
+    } else {
+        items.append_move([b.clone() for b in d.blocks[end..last]])
+        items.append_move(moved)
+    }
+    d.change(first, last, items, caret(from, 0))
+}
+
+test "Markdown survives a round trip" {
+    for s in ["", "one\n\n  - [X] text\n> abc  \n  ", "## C\r\n\r\n1. title\r\n", "```rs\n# foo\n\n```\n---\n", "## Привет 📝\n- [[foo]]\n\n", "a\r\nb\n"] {
+        assert Document.new(s).markdown() == s
+    }
+}
+
+test "history with Unicode" {
+    let d = Document.new("- [x] Зима☃️\n- last")
+    let four = "Зима".len()
+    let _ = d.split(0, four, four, .None)
+    assert d.markdown() == "- [x] Зима\n- [ ] ☃️\n- last"
+    d.move_range(1, 2, 2)
+    assert d.markdown() == "- [x] Зима\n- last\n- [ ] ☃️"
+    let _ = d.undo(false, caret(1, 0))
+    let _ = d.undo(false, caret(1, 0))
+    assert d.markdown() == "- [x] Зима☃️\n- last"
+    let _ = d.undo(true, caret(0, four))
+    let _ = d.merge(1)
+    assert d.markdown() == "- [x] Зима☃️\n- last"
+}

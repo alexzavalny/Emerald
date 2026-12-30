@@ -19,6 +19,33 @@ pub fn folder(path: &str) -> &str {
     path.rsplit_once('/').map_or("", |(s, _)| s)
 }
 
+/// Undoes the escapes Emerald writes in Markdown link targets.
+pub fn unescape(target: &str) -> String {
+    target
+        .replace("%20", " ")
+        .replace("%28", "(")
+        .replace("%29", ")")
+}
+
+/// The vault path of a file linked from a note. Web addresses and paths outside the vault have none.
+pub fn relative(note: &str, target: &str) -> Option<String> {
+    if target.is_empty() || target.starts_with('/') || target.contains(':') {
+        return None;
+    }
+    let target = unescape(target);
+    let mut parts: Vec<_> = folder(note).split('/').filter(|p| !p.is_empty()).collect();
+    for part in target.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            _ => parts.push(part),
+        }
+    }
+    Some(parts.join("/"))
+}
+
 pub fn note_path(name: &str) -> io::Result<String> {
     let name = name.trim();
     let name = name.strip_suffix(".md").unwrap_or(name);
@@ -205,9 +232,10 @@ pub fn seed(root: &Path) -> io::Result<()> {
 pub struct Index {
     pub notes: BTreeMap<String, Entry>,
     pub queries: BTreeSet<String>,
+    pub images: BTreeSet<String>,
     pub folders: BTreeSet<String>,
     pub errors: usize,
-    names: HashMap<String, Vec<String>>,
+    pub(crate) names: HashMap<String, Vec<String>>,
 }
 
 pub struct Entry {
@@ -215,6 +243,15 @@ pub struct Entry {
     pub text: String,
     pub search: crate::search::SearchText,
     pub links: Vec<(String, String)>,
+}
+
+/// The formats Emerald can show.
+pub fn is_image(path: &str) -> bool {
+    path.rsplit_once('.').is_some_and(|(_, ext)| {
+        ["png", "jpg", "jpeg", "webp"]
+            .iter()
+            .any(|e| ext.eq_ignore_ascii_case(e))
+    })
 }
 
 pub fn wiki_target(link: &str) -> &str {
@@ -258,6 +295,8 @@ impl Index {
                 self.read_dir(root, &path);
             } else if kind.is_file() && path.ends_with(".query") {
                 self.queries.insert(path);
+            } else if kind.is_file() && is_image(&path) {
+                self.images.insert(path);
             } else if kind.is_file() && path.to_ascii_lowercase().ends_with(".md") {
                 match fs::read_to_string(item.path()) {
                     Ok(body) => self.insert(&path, body),
@@ -266,17 +305,24 @@ impl Index {
             }
         }
     }
+    fn add_folders(&mut self, path: &str) {
+        let mut dir = folder(path);
+        while !dir.is_empty() {
+            self.folders.insert(dir.into());
+            dir = folder(dir);
+        }
+    }
+    pub fn insert_image(&mut self, path: String) {
+        self.add_folders(&path);
+        self.images.insert(path);
+    }
     pub fn insert(&mut self, path: &str, text: String) {
         if !self.notes.contains_key(path) {
             self.names
                 .entry(title(path).to_lowercase())
                 .or_default()
                 .push(path.into());
-            let mut dir = folder(path);
-            while !dir.is_empty() {
-                self.folders.insert(dir.into());
-                dir = folder(dir);
-            }
+            self.add_folders(path);
         }
         let mut links = Vec::new();
         let mut code = false;

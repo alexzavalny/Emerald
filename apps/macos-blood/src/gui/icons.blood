@@ -1,0 +1,108 @@
+/// Line icons on a 24-point grid.
+namespace emerald
+
+/// `P` is a polyline, `C` a circle (x, y, radius) and `R` a rectangle (x, y, width, height).
+fn sketch(name: str) -> str {
+    match name {
+        "settings" => "P3,7 8,7;P12,7 21,7;P8,5 12,5 12,9 8,9 8,5;P3,17 13,17;P17,17 21,17;P13,15 17,15 17,19 13,19 13,15"
+        "spark" => "P10,4 12,11 19,13 12,15 10,22 8,15 1,13 8,11 10,4;P19,2 19,8;P16,5 22,5"
+        "table" => "R2 3 20 18;P2,9 22,9;P2,15 22,15;P9,3 9,21"
+        "image" => "R2 3 20 18;C8 9 2;P3,18 8,14 11,16 16,11 22,17"
+        "plus" => "P4,12 20,12;P12,4 12,20"
+        "search" => "C10 10 7.5;P16,16 22,22"
+        "calendar" => "R3 5 18 16;P7,2 7,8;P17,2 17,8;P3,10 21,10;P7,15 10,15"
+        "graph" => "C12 5 3;C5 18 3;C19 18 3;P10,7 6,15;P14,7 18,15;P8,18 16,18"
+        "file" => "P5,2 14,2 20,8 20,22 5,22 5,2;P14,2 14,8 20,8;P8,12 16,12;P8,16 16,16"
+        "folder" => "P2,5 9,5 12,8 22,8 22,20 2,20 2,5"
+        "vault" => "P2,8 12,3 22,8 12,13 2,8;P2,12 12,17 22,12;P2,16 12,21 22,16"
+        "left" => "P15,5 8,12 15,19"
+        "right" => "P9,5 16,12 9,19"
+        "down" => "P5,9 12,16 19,9"
+        "back" => "P11,5 4,12 11,19;P4,12 21,12"
+        "next" => "P13,5 20,12 13,19;P20,12 3,12"
+        "check" => "P4,12 10,18 20,6"
+        "expand" => "P14,4 20,4 20,10;P4,14 4,20 10,20;P20,4 4,20"
+        "link" => "P10,8 14,4 18,3 21,6 20,10 16,14;P8,10 4,14 3,18 6,21 10,20 14,16;P8,16 16,8"
+        "edit" => "P4,16 17,3 21,7 8,20 3,21 4,16;P14,6 18,10"
+        "code" => "P7,6 1,12 7,18;P17,6 23,12 17,18;P14,3 10,21"
+        "copy" => "R8 8 13 13;P4,16 3,16 3,3 16,3 16,5"
+        "trash" => "P5,6 6,21 18,21 19,6;P2,6 22,6;P9,6 9,3 15,3 15,6"
+        "close" => "P5,5 19,19;P19,5 5,19"
+        "panels" => "R2 3 20 18;P15,3 15,21"
+        "side" => "R2 3 20 18;P9,3 9,21"
+        "outline" => "P8,6 22,6;P8,12 22,12;P8,18 22,18;D3 6 1.6;D3 12 1.6;D3 18 1.6"
+        "more" => "D4 12 1.8;D12 12 1.8;D20 12 1.8"
+        "handle" => "D9 5 1.85;D9 12 1.85;D9 19 1.85;D15 5 1.85;D15 12 1.85;D15 19 1.85"
+        "newfolder" => "P8,4 11,7 19.5,7 20.75,7.335 21.665,8.25 22,9.5 22,17.5 21.665,18.75 20.75,19.665 19.5,20 4.5,20 3.25,19.665 2.335,18.75 2,17.5 2,6.5 2.335,5.25 3.25,4.335 4.5,4 8,4;P8.5,13.5 15.5,13.5;P12,10 12,17"
+        _ => ""
+    }
+}
+
+fn numbers(s: str) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for part in s.replace(",", " ").split(" ") {
+        out.push(std.num.parse_f32(part) ?? 0.0)
+    }
+    out
+}
+
+/// Draws an icon of size `s` around a point.
+pub fn Gui.icon(mut g: Gui, cx: f32, cy: f32, s: f32, c: ui.Color, name: str) needs { Mac } {
+    let k = s / 24.0
+    let x0 = cx - 12.0 * k
+    let y0 = cy - 12.0 * k
+    if !g.visible(around(cx, cy, s, s)) { return }
+    let w = std.num.max(1.85 * k, 1.15)
+    match name {
+        "star" | "fav" => {
+            let pts: Vec<(f32, f32)> = []
+            for i in 0..11u64 {
+                let a = std.f32.PI * i.to_f32() / 5.0
+                let r = k * (if i % 2 == 0 { 10.5 } else { 5.35 })
+                pts.push((cx + a.sin() * r, cy - a.cos() * r))
+            }
+            for i in 0..10u64 {
+                if name == "fav" { g.triangle((cx, cy), pts[i], pts[i + 1], c) }
+                g.pen(pts[i], pts[i + 1], w, c)
+            }
+            return
+        }
+        "reload" | "refresh" => {
+            let reload = name == "reload"
+            let last: Option<(f32, f32)> = .None
+            for i in 0..(if reload { 21u64 } else { 30u64 }) {
+                let deg = if reload { 15.0 * i.to_f32() - 45.0 } else { 25.0 + 10.0 * i.to_f32() }
+                let a = deg * std.f32.PI / 180.0
+                let p = if reload { (x0 + (12.0 + 8.5 * a.cos()) * k, y0 + (12.0 - 8.5 * a.sin()) * k) } else { (x0 + (11.5 + 9.0 * a.cos()) * k, y0 + (12.0 + 9.0 * a.sin()) * k) }
+                if last is .Some(q) { g.pen(q, p, w, c) }
+                last = .Some(p)
+            }
+            let tail = if reload { [(20.0f32, 12.0f32), (20.0f32, 18.0f32), (14.0f32, 18.0f32)] } else { [(21.0f32, 3.0f32), (21.0f32, 9.0f32), (15.0f32, 9.0f32)] }
+            for i in 0..2u64 { g.pen((x0 + tail[i].0 * k, y0 + tail[i].1 * k), (x0 + tail[i + 1].0 * k, y0 + tail[i + 1].1 * k), w, c) }
+            if !reload { g.pen(last ?? (x0, y0), (x0 + 21.0 * k, y0 + 9.0 * k), w, c) }
+            return
+        }
+        "help" => {
+            g.ring(cx, cy, 10.0 * k, w, c)
+            g.text_mid(cx, cy, "?", bold(16.0 * k), c)
+            return
+        }
+        _ => {}
+    }
+    for item in sketch(name).split(";") {
+        if item.is_empty() { continue }
+        let n = numbers(item[1..].clone())
+        match item.byte(0) {
+            'P' => {
+                let i: u64 = 0
+                while i + 3 < n.len() {
+                    g.pen((x0 + n[i] * k, y0 + n[i + 1] * k), (x0 + n[i + 2] * k, y0 + n[i + 3] * k), w, c)
+                    i += 2
+                }
+            }
+            'C' => g.ring(x0 + n[0] * k, y0 + n[1] * k, n[2] * k, w, c)
+            'D' => g.dot(x0 + n[0] * k, y0 + n[1] * k, n[2] * k, c)
+            _ => g.outline(ui.Rect.new(x0 + n[0] * k - w / 2.0, y0 + n[1] * k - w / 2.0, n[2] * k + w, n[3] * k + w), c, 2.0 + w / 2.0, w)
+        }
+    }
+}

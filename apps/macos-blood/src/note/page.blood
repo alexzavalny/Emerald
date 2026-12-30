@@ -1,0 +1,472 @@
+/// Draws an open note.
+namespace emerald
+
+/// What a note needs around it.
+pub struct Place { pub root: str, pub path: str }
+
+fn block_id(i: u64) -> u64 { id("block", i) }
+
+/// Shows the note in `view`, with its text laid out for the width of `page`.
+pub fn Editor.show(mut e: Editor, mut g: Gui, view: ui.Rect, page: ui.Rect, at: Place, idx: emerald.core.Index, mut live: Live, mut pictures: Pictures) -> Option<Action> needs { Mac, std.sys.Fs } {
+    let pad = std.num.max((page.w - 748.0) / 2.0, 46.0)
+    let body = page.w - pad * 2.0
+    if e.width != page.w {
+        e.heights = []
+        e.width = page.w
+    }
+    let target: Option<u64> = if e.jump.is_some() { e.jump } else if e.focus is .Some(p) { .Some(p.block) } else { e.active }
+    while e.root() is .Some(i) {
+        if i < e.doc.blocks.len() && (if target is .Some(t) { t >= i && t < e.doc.subtree(i) } else { true }) { break }
+        e.zoom.truncate(e.zoom.len() - 1)
+        e.heights = []
+    }
+    let scroll = id("${at.path}\n${e.source.is_some()}")
+    if e.reset_scroll { g.scroll_to(scroll, 0.0) }
+    e.reset_scroll = false
+    g.scroll(scroll, view) { mut g, top =>
+        let y = top + 32.0
+        if e.source.is_some() {
+            y + e.show_source(mut g, page.x + pad, y, body) + 60.0
+        } else {
+            e.show_blocks(mut g, view, page.x + pad, y, body, at, idx, target, mut live, mut pictures)
+        }
+    }
+    if e.focus.is_some() { g.again = true }
+    // A press anywhere else ends the edit.
+    if e.active is .Some(i) && e.focus.is_none() && g.event is .Down { .. } && g.top == 0 && !e.owns_press(g, i) {
+        if g.focus == block_id(i) || e.doc.blocks[i].table.is_some() { g.blur() }
+        e.active = .None
+    }
+    std.mem.replace(mut e.action, .None)
+}
+
+/// Whether the pointer pressed on the block that is being edited.
+fn Editor.owns_press(e: Editor, g: Gui, i: u64) -> bool {
+    for h in g.hits { if h.id == g.focus && holds(h.rect, g.x, g.y) { return true } }
+    i >= e.doc.blocks.len()
+}
+
+fn Editor.show_source(mut e: Editor, mut g: Gui, x: f32, y: f32, w: f32) -> f32 needs { Mac } {
+    let text = std.mem.replace(mut e.source, .None) ?? ""
+    let (h, changed) = g.area(id("source"), x, y, w, mut text, mono(16.0), g.tall(mono(16.0)))
+    e.source = .Some(text)
+    if changed { e.changed = true }
+    h
+}
+
+/// The way back from a block that fills the page. Returns the bottom.
+fn Editor.breadcrumb(mut e: Editor, mut g: Gui, left: f32, top: f32, w: f32, path: str) -> f32 needs { Mac } {
+    let x = left
+    let y = top + 13.0
+    let face = font(16.0)
+    let depth: Option<u64> = .None
+    for i in 0..e.zoom.len() {
+        let label = emerald.core.title(path).to_owned()
+        if i > 0 {
+            let text = Inline.of(e.doc.blocks[e.zoom[i - 1]]).text
+            let first = (emerald.core.cut(text, "\n") ?? (text[..], text[..0])).0.trim()
+            label = if first.is_empty() { "Untitled" } else if std.text.char_count(first) > 32 { "${emerald.core.take_chars(first, 31)}…" } else { first }
+        }
+        let wide = g.width(label, face)
+        if x + wide > left + w && x > left {
+            x = left
+            y += 26.0
+        }
+        let r = g.link(id("crumb", i), x, y, label, face, g.c.mint)
+        if i == 0 { g.hint(r, "Show full note") }
+        if r.clicked { depth = .Some(i) }
+        x = g.text(x + wide + 8.0, y, "›", face, g.c.body) + 8.0
+    }
+    let r = g.secondary(id("zoom out"), x, y - 12.0, 24.0, "Zoom out", 14.0)
+    g.hint(r, "⌥ ⌘ ←")
+    if r.clicked { e.zoom_out() } else if depth is .Some(d) { e.set_depth(d) }
+    y + 13.0
+}
+
+fn Editor.show_blocks(mut e: Editor, mut g: Gui, view: ui.Rect, x: f32, top: f32, w: f32, at: Place, idx: emerald.core.Index, target: Option<u64>, mut live: Live, mut pictures: Pictures) -> f32 needs { Mac, std.sys.Fs } {
+    let y = top
+    if !e.zoom.is_empty() {
+        y = e.breadcrumb(mut g, x, y, w, at.path)
+        if e.reset_scroll {
+            g.redo = true
+            return y + view.h
+        }
+        y += 12.0
+    }
+    let n = e.doc.blocks.len()
+    while e.heights.len() < n { e.heights.push(33.0) }
+    e.heights.truncate(n)
+    let focus: Option<Caret> = if g.blocked { .None } else { std.mem.replace(mut e.focus, .None) }
+    if focus is .Some(p) { e.active = if is_solid(e.doc.blocks[p.block].kind()) { .None } else { .Some(p.block) } }
+    let jump = std.mem.replace(mut e.jump, .None)
+    let (first, last) = e.visible()
+    if e.zoom.is_empty() {
+        y = e.cover(mut g, x, y, w, at, mut pictures)
+        y = e.title(mut g, x, y, w, at.path)
+    }
+    let base = if e.root() is .Some(i) { e.doc.blocks[i].indent().len() } else { 0 }
+    let drop_at: Option<u64> = .None
+    let i = first
+    while i < last {
+        let next = i + 1
+        if e.doc.blocks[i].folded {
+            let end = std.num.min(e.doc.fold_end(i), last)
+            let wanted = if target is .Some(t) { t > i && t < end } else { false }
+            // Show search hits, outline jumps, anchors and undo targets.
+            if end <= i + 1 || wanted { e.doc.blocks[i].folded = false } else { next = end }
+        }
+        let seen = y < view.bottom() + 75.0 && y + e.heights[i] > view.y - 75.0
+        if !seen && e.active != .Some(i) && jump != .Some(i) {
+            y += e.heights[i]
+            i = next
+            continue
+        }
+        let row = Spot { i, x, w, base, last, focused: focus.is_some(), jump: jump == .Some(i) }
+        let (bottom, drop) = e.show_block(mut g, row, y, at, idx, mut live, mut pictures)
+        if e.doc.blocks.len() != n || e.reset_scroll {
+            g.redo = true
+            return y + view.h
+        }
+        if drop is .Some(_) { drop_at = drop }
+        if (e.heights[i] - (bottom - y)).abs() > 0.5 && !seen { g.redo = true }
+        e.heights[i] = bottom - y
+        y = bottom
+        i = next
+    }
+    if e.dragging is .Some(from) && g.event is .Up { .. } {
+        e.dragging = .None
+        if drop_at is .Some(to) && from < n { e.move_block(from, to, 0) }
+    }
+    let space = ui.Rect.new(x, y, w, std.num.max(view.bottom() - y, 85.0))
+    let r = g.click(id("bottom"), space)
+    if r.hovered { g.cursor = .Text }
+    if r.clicked {
+        if !e.is_root(last - 1) && e.doc.blocks[last - 1].text.is_empty() { e.put_caret(caret(last - 1, 0)) } else { e.insert_blank(last) }
+    }
+    space.bottom()
+}
+
+/// Where a block goes on the page.
+@derive(Copy)
+struct Spot { i: u64, x: f32, w: f32, base: u64, last: u64, focused: bool, jump: bool }
+
+/// Draws one block. Returns its bottom, and where a block that is dragged over it would go.
+fn Editor.show_block(mut e: Editor, mut g: Gui, p: Spot, top: f32, at: Place, idx: emerald.core.Index, mut live: Live, mut pictures: Pictures) -> (f32, Option<u64>) needs { Mac, std.sys.Fs } {
+    let i = p.i
+    let n = e.doc.blocks.len()
+    let b = e.doc.blocks[i].clone()
+    let kind = b.kind()
+    let deep = b.indent().len()
+    let indent = std.num.min((if deep > p.base { deep - p.base } else { 0 }).to_f32() * 11.0, p.w * 0.42)
+    let gap: f32 = match kind { .Bullet | .Task(_) => 27.0, .Number => 32.0, .Quote => 19.0, .Code => 13.0, _ => 0.0 }
+    let y = top
+    if kind is .Heading(_) { y += 14.0 }
+    if kind is .Code | .Quote | .Table { y += 9.0 }
+    let x = p.x + indent + gap
+    let w = p.w - indent - gap
+    let (mx, my) = (p.x + indent, y + 13.0)
+    let panel = g.hold()
+    match kind {
+        .Task(done) => {
+            let spot = around(mx + 8.5, my, 16.5, 16.5)
+            let r = g.click(id("task", i), inset(spot, -3.0, -3.0))
+            g.name(r, "Toggle task")
+            g.boxed(spot, if done { g.c.mint } else { ui.Color.clear() }, 4.0, 1.45, if done || r.hovered { g.c.mint } else { g.c.dim })
+            if done { g.icon(mx + 8.5, my, 15.0, g.c.side, "check") }
+            if r.clicked {
+                let next = b.clone()
+                next.toggle()
+                e.doc.change(i, i + 1, [next], caret(i, 0))
+                e.changed = true
+            }
+        }
+        .Bullet => g.dot(mx + 8.0, my, 3.0, g.c.mint)
+        .Number => { let _ = g.text(mx, my, b.prefix.trim(), font(17.0), g.c.mint) }
+        _ => {}
+    }
+    let editing = e.active == .Some(i)
+    let bottom = y + match kind {
+        .Table => e.grid(mut g, i, x, y, w, editing && p.focused)
+        .Live => e.show_card(mut g, i, x, y, w, mut live)
+        .Image => e.image_block(mut g, i, x, y, w, at, mut pictures)
+        .Divider => {
+            g.line((x, y + 11.0), (x + w, y + 11.0), g.c.line)
+            22.0
+        }
+        _ => if editing { e.edit(mut g, i, block_id(i), x, y, w, idx, p.focused) } else { e.preview(mut g, i, x, y, w) }
+    }
+    if e.doc.blocks.len() != n { return (bottom, .None) }
+    let r = ui.Rect.new(p.x - 43.0, y, p.w + 43.0, bottom - y)
+    if kind == .Text && b.text.is_empty() && w > 385.0 && (editing || g.over(r)) {
+        let spot = ui.Rect.new(x + w - 76.0, y, 76.0, 26.0)
+        let add = g.click(id("add table", i), spot)
+        g.name(add, "Insert table")
+        g.hint(add, "Insert table  /table")
+        let c = if add.hovered { g.c.mint } else { g.c.muted }
+        if add.hovered { g.fill(spot, g.c.active, 5.0) }
+        g.icon(spot.x + 15.0, y + 13.0, 16.0, c, "table")
+        let _ = g.text(spot.x + 29.0, y + 13.0, "Table", font(14.0), c)
+        if add.clicked { e.convert(i, "table", false) }
+    }
+    let end = bottom
+    if kind is .Code | .Quote {
+        let back = ui.Rect.new(p.x + indent, y - 8.0, p.w - indent, bottom - y + 16.0)
+        if kind == .Quote { g.fill_held(panel, ui.Rect.new(back.x, back.y, 3.0, back.h), g.c.mint, 2.0) }
+        g.fill_held(panel, back, if kind == .Code { g.c.side } else { g.c.shade(0x1c2a2a, 0xeff8f4) }, 6.0)
+        end += 11.0
+    }
+    if p.jump { g.show(r, true) }
+    let under = std.num.min(e.doc.fold_end(i), p.last)
+    let cx = mx - 14.0
+    let cy = my
+    if kind is .Heading(_) || e.is_root(i) { cy += (typography(e.display_kind(i), g.c).2 - 26.0) / 2.0 }
+    if under > i + 1 {
+        e.disclosure(mut g, i, cx, cy, under - i - 1)
+        cx -= 21.0
+    }
+    e.handle(mut g, i, r, cx, cy, idx.link_name(at.path).to_owned(), mut live)
+    let drop: Option<u64> = .None
+    if e.doc.blocks.len() == n && e.dragging is .Some(from) {
+        g.cursor = .Grab
+        if from != i && holds(inset(r, 0.0, -9.0), g.x, g.y) {
+            let after = e.is_root(i) || g.y > y + (bottom - y) / 2.0
+            let line = if after { bottom + 3.0 } else { y - 3.0 }
+            g.stroke((p.x, line), (r.right(), line), 2.0, g.c.mint)
+            drop = .Some(if after { e.next_visible(i) } else { i })
+        }
+    }
+    (end + (if kind is .Heading(_) { 8.0 } else { 6.0 }), drop)
+}
+
+/// A block that is not being edited. Returns its height.
+fn Editor.preview(mut e: Editor, mut g: Gui, i: u64, x: f32, y: f32, w: f32) -> f32 needs { Mac } {
+    let b = e.doc.blocks[i].clone()
+    let inline = Inline.of(b)
+    let t = g.layout(inline.block_job(e.display_kind(i), g.c), w)
+    let h = std.num.max(t.height, 26.0)
+    let r = g.click_and_drag(block_id(i), ui.Rect.new(x, y, w, h))
+    g.name(r, if inline.text.is_empty() { "Empty block" } else { inline.text })
+    if b.text.is_empty() && (r.hovered || e.doc.blocks.len() == 1) { g.text_to(x, y + h / 2.0, x + w, HINT, font(17.0), g.c.dim) }
+    if r.hovered || r.down {
+        let at = t.at(g.x - x, g.y - y)
+        let link: Option<str> = if g.x < x + t.width + 2.0 { inline.hit(at).1 } else { .None }
+        g.cursor = if link.is_some() { .Hand } else { .Text }
+        if link is .Some(target) {
+            if r.clicked { e.action = .Some(.Link(target.clone())) }
+        } else if r.pressed {
+            // The press goes on as a selection in the editor of the same block.
+            e.put_caret(caret(i, at))
+        }
+    }
+    g.galley(x, y, t)
+    g.keep(t)
+    h
+}
+
+fn Editor.disclosure(mut e: Editor, mut g: Gui, i: u64, cx: f32, cy: f32, count: u64) needs { Mac } {
+    let folded = e.doc.blocks[i].folded
+    let r = g.click(id("fold", i), around(cx, cy, 20.0, 22.0))
+    let label = if folded { "Expand" } else { "Collapse" }
+    g.name(r, label)
+    g.hint(r, "${label} ${count} ${if count == 1 { "block" } else { "blocks" }}   ⌘ ⌥ F")
+    if folded || r.hovered { g.fill(r.rect, if folded { g.c.active } else { g.c.hover }, 5.0) }
+    g.icon(cx, cy, 17.0, if folded || r.hovered { g.c.mint } else { g.c.muted }, if folded { "right" } else { "down" })
+    if r.clicked {
+        e.toggle_fold(i)
+        g.redo = true
+    }
+}
+
+/// The six dots beside a block: drag to move it, click for its menu.
+fn Editor.handle(mut e: Editor, mut g: Gui, i: u64, r: ui.Rect, cx: f32, cy: f32, link_name: str, mut live: Live) needs { Mac } {
+    let key = id("handle", i)
+    let grip = g.click_and_drag(key, around(cx, cy, 19.0, 25.0))
+    g.name(grip, "Block menu")
+    if grip.hovered { g.cursor = .Grab }
+    if g.over(inset(r, 0.0, -2.0)) || g.is_open(key) || e.dragging == .Some(i) || e.active == .Some(i) {
+        if grip.hovered { g.fill(grip.rect, g.c.hover, 4.0) }
+        g.icon(cx, cy, 18.0, g.c.muted, "handle")
+    }
+    if grip.dragged && grip.down && !e.is_root(i) { e.dragging = .Some(i) }
+    if grip.clicked { g.toggle(key, grip.rect.x, grip.rect.bottom() + 4.0) }
+    if !g.is_open(key) { return }
+
+    let b = e.doc.blocks[i].clone()
+    let kind = b.kind()
+    let zoomed = e.is_root(i)
+    let items: Vec<Item> = [if zoomed { item("expand", "Zoom out", "⌥ ⌘ ←") } else { item("expand", "Zoom in", "⌥ ⌘ →") }, Item {}]
+    let verbs: Vec<str> = ["zoom", ""]
+    let reference = emerald.core.LiveRef.parse(b.text)
+    if kind == .Live && reference is .Some(ref) {
+        items.push(item("reload", "Reload"))
+        verbs.push("reload")
+        items.push(item("image", match ref.provider { .Imdb => "Change movie…", .Fide => "Change player…", .ChessResults => "Change result…" }))
+        verbs.push("change")
+    } else {
+        items.push(item("spark", "AI Generate…", "/ai"))
+        verbs.push("ai")
+        if kind == .Table {
+            items.push(item("copy", "Copy table"))
+            verbs.push("tsv")
+        } else {
+            for t in block_types() {
+                items.push(item(t.2, if t.2 == "image" && kind == .Image { "Replace image…" } else { t.0 }))
+                verbs.push("=${t.1}")
+            }
+        }
+    }
+    items.push(Item {})
+    verbs.push("")
+    if !b.text.is_empty() && !is_closed(kind) {
+        items.push(item("link", "Copy block link"))
+        verbs.push("link")
+    }
+    items.push(item("copy", "Duplicate block"))
+    verbs.push("copy")
+    items.push(item("trash", "Delete block"))
+    verbs.push("delete")
+    let picked = g.menu(key, 192.0, items) ?? return
+    let verb = verbs[picked].clone()
+    let was = e.caret
+    match verb {
+        "zoom" => if zoomed { e.zoom_out() } else { e.zoom_in(i) }
+        "reload" => if reference is .Some(ref) { live.reload(ref) }
+        "change" => if reference is .Some(ref) { e.action = .Some(.PickLive { block: i, provider: ref.provider }) }
+        "ai" => e.action = .Some(.Generate(i))
+        "tsv" => if b.table is .Some(t) { copy_text(t.tsv()) }
+        "link" => {
+            let mark = e.doc.reference_block(i, (std.hash.wyhash(b.text, (g.now * 1000.0).to_u64()) & 0xffffffff).to_u32())
+            copy_text("[[${link_name}#^${mark}]]")
+            e.changed = true
+        }
+        "copy" => {
+            let twin = b.clone()
+            twin.folded = false
+            twin.text = b.label().to_owned()
+            e.doc.change(i + 1, i + 1, [twin], was)
+            e.modified(caret(i + 1, 0))
+        }
+        "delete" => e.delete_block(i)
+        _ => e.convert(i, verb[1..].clone(), false)
+    }
+}
+
+fn Editor.show_card(mut e: Editor, mut g: Gui, i: u64, x: f32, y: f32, w: f32, mut live: Live) -> f32 needs { Mac } {
+    let (h, command) = live.card(mut g, id("card", i), x, y, w, e.doc.blocks[i].text)
+    match command {
+        .Some(.Change(provider)) => e.action = .Some(.PickLive { block: i, provider })
+        .Some(.Settings) => e.action = .Some(.MovieSettings)
+        .Some(.Delete) => e.delete_block(i)
+        .None => {}
+    }
+    h
+}
+
+/// Draws a picture, or a cover across the full width. Returns its size, and whether it is missing.
+fn Editor.picture(mut e: Editor, mut g: Gui, url: str, x: f32, y: f32, w: f32, at: Place, mut pictures: Pictures, cover: bool) -> (f32, f32, bool) needs { Mac, std.sys.Fs } {
+    let slot = e.images.find_index { p => p.0 == url } ?? {
+        e.images.push((url.clone(), find_picture(at.root, emerald.core.relative(at.path, url))))
+        e.images.len() - 1
+    }
+    pictures.update(mut e.images[slot].1)
+    let size = e.images[slot].1.size
+    let failed = false
+    let image: Option<ui.ImageId> = .None
+    if e.images[slot].1.loaded is .Some(l) {
+        match l {
+            .Shown { image: shown, w: iw, h: ih } => {
+                image = .Some(shown)
+                size = .Some((iw, ih))
+            }
+            .Failed { .. } => failed = true
+        }
+    }
+    if !failed && size is .Some(s) {
+        let whole = s.1 * w / s.0
+        let k = std.num.min(w / s.0, 360.0 / s.1)
+        let r = if cover { ui.Rect.new(x, y, w, std.num.min(whole, 300.0)) } else { ui.Rect.new(x, y, s.0 * k, s.1 * k) }
+        // A tall cover shows its middle.
+        if image is .Some(shown) { g.cropped(r, if cover { ui.Rect.new(x, y - (whole - r.h) / 2.0, w, whole) } else { r }, shown, 10.0) } else { g.fill(r, g.c.surface, 10.0) }
+        return (r.w, r.h, false)
+    }
+    let r = ui.Rect.new(x, y, w, 44.0)
+    g.fill(r, g.c.surface, 7.0)
+    g.icon(x + 20.0, y + 22.0, 19.0, g.c.muted, "image")
+    g.text_to(x + 40.0, y + 22.0, r.right(), if failed { "Image unavailable · Replace image…" } else { "Loading picture…" }, font(15.0), g.c.body)
+    (w, 44.0, failed)
+}
+
+fn Editor.image_block(mut e: Editor, mut g: Gui, i: u64, x: f32, y: f32, w: f32, at: Place, mut pictures: Pictures) -> f32 needs { Mac, std.sys.Fs } {
+    let url = (e.doc.blocks[i].image() ?? "").to_owned()
+    let (iw, h, missing) = e.picture(mut g, url, x, y, w, at, mut pictures, false)
+    if missing {
+        let r = g.click(id("replace", i), ui.Rect.new(x, y, iw, h))
+        g.name(r, "Replace image")
+        if r.clicked { e.action = .Some(.PickImage(.Some((i, i + 1)))) }
+    }
+    h
+}
+
+/// The cover above the title. Returns the bottom.
+fn Editor.cover(mut e: Editor, mut g: Gui, x: f32, y: f32, w: f32, at: Place, mut pictures: Pictures) -> f32 needs { Mac, std.sys.Fs } {
+    let url = (e.doc.properties.cover() ?? return y).to_owned()
+    let (_, h, _) = e.picture(mut g, url, x, y, w, at, mut pictures, true)
+    if !e.doc.properties.locked && g.over(ui.Rect.new(x, y, w, h)) {
+        let bar = ui.Rect.new(x + w - 72.0, y + 6.0, 66.0, 32.0)
+        g.fill(bar, g.c.bg, 8.0)
+        let (cx, cy) = mid(bar)
+        if g.tool(id("change cover"), cx - 16.0, cy, "image", "Change cover", g.c.muted).clicked { e.action = .Some(.PickImage(.None)) }
+        if g.tool(id("remove cover"), cx + 16.0, cy, "close", "Remove cover", g.c.muted).clicked {
+            let crlf = e.doc.crlf
+            e.doc.properties.set("cover", .None, crlf)
+            e.changed = true
+        }
+    }
+    y + h + 14.0
+}
+
+/// The title and the properties. Returns the bottom.
+fn Editor.title(mut e: Editor, mut g: Gui, x: f32, y: f32, w: f32, path: str) -> f32 needs { Mac } {
+    let format = Format { face: bold(37.0), color: g.c.text }
+    let t = g.layout(Job.plain(emerald.core.title(path), format, g.tall(format.face)), std.num.max(w - 36.0, 40.0))
+    let r = ui.Rect.new(x, y, w, std.num.max(t.height, 43.0))
+    g.galley(x, y, t)
+    let props = e.doc.properties.clone()
+    let show = !props.locked && e.draft.is_none() && g.over(r)
+    // Each button shrinks to its icon beside a long title.
+    let wide = w - t.width > 194.0
+    g.keep(t)
+    let property_w: f32 = if wide { 96.0 } else { 28.0 }
+    let cover_w: f32 = if wide { 78.0 } else { 28.0 }
+    let property = ui.Rect.new(r.right() - property_w, r.y + r.h / 2.0 - 14.0, property_w, 28.0)
+    let cover = ui.Rect.new(property.x - 4.0 - cover_w, property.y, cover_w, 28.0)
+    let has_cover = props.get("cover").is_some()
+    let end = if !show { r.right() } else if has_cover { property.x } else { cover.x }
+    let rename = g.click(id("rename note"), ui.Rect.new(x, y, end - x, r.h))
+    g.name(rename, "Rename note")
+    g.hint(rename, "Rename note")
+    if rename.clicked { e.action = .Some(.Rename) }
+    if show {
+        if title_button(mut g, property, wide, "plus", "Property", "Add property") {
+            e.draft = .Some(Draft {})
+            e.active = .None
+        }
+        if !has_cover && title_button(mut g, cover, wide, "image", "Cover", "Add cover") { e.action = .Some(.PickImage(.None)) }
+    }
+    let crlf = e.doc.crlf
+    let (bottom, changed) = show_properties(mut e.doc.properties, mut g, x, r.bottom() + 13.0, w, crlf, mut e.draft)
+    if changed { e.changed = true }
+    bottom
+}
+
+fn title_button(mut g: Gui, r: ui.Rect, wide: bool, icon: str, label: str, hint: str) -> bool needs { Mac } {
+    let res = g.click(id(hint), r)
+    g.name(res, hint)
+    let c = if res.hovered { g.c.mint } else { g.c.muted }
+    if res.hovered { g.fill(r, g.c.hover, 6.0) }
+    let cy = r.y + r.h / 2.0
+    g.icon(r.x + 14.0, cy, 15.0, c, icon)
+    if wide { let _ = g.text(r.x + 26.0, cy, label, font(14.0), c) }
+    g.hint(res, hint)
+    res.clicked
+}

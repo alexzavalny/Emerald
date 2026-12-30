@@ -1,0 +1,52 @@
+/// References to live blocks, written as pictures with a known scheme.
+namespace emerald.core
+
+/// Only registered, validated schemes are live. Ordinary picture targets stay local.
+@derive(Copy, Eq, Hash)
+pub enum Provider { Imdb, Fide, ChessResults }
+
+pub fn Provider.scheme(p: Provider) -> str {
+    match p {
+        .Imdb => "imdb"
+        .Fide => "fide"
+        .ChessResults => "chess-results"
+    }
+}
+
+fn is_id(id: str) -> bool { id.len() <= 9 && !id.starts_with("0") && digits(id) }
+
+pub fn Provider.valid(p: Provider, id: str) -> bool {
+    match p {
+        .Fide => is_id(id)
+        // Tournament, then the player's starting number in it.
+        .ChessResults => if cut(id, "/") is .Some(parts) { is_id(parts.0) && is_id(parts.1) } else { false }
+        .Imdb => if after(id, "tt") is .Some(n) { n.len() >= 7 && n.len() <= 10 && digits(n) } else { false }
+    }
+}
+
+@derive(Eq)
+pub struct LiveRef {
+    pub provider: Provider,
+    pub id: str,
+    pub label: str,
+}
+
+pub fn LiveRef.parse(line: str) -> Option<LiveRef> {
+    let rest = after(line, "![") ?? return .None
+    let inside = before(rest, ")") ?? return .None
+    let parts = cut(inside, "](") ?? return .None
+    let target = cut(parts.1, ":") ?? return .None
+    for provider in [Provider.Imdb, Provider.Fide, Provider.ChessResults] {
+        if target.0 == provider.scheme() && provider.valid(target.1) {
+            return .Some(LiveRef { provider, id: target.1.to_owned(), label: parts.0.to_owned() })
+        }
+    }
+    .None
+}
+
+pub fn LiveRef.key(r: LiveRef) -> str { "${r.provider.scheme()}:${r.id}" }
+
+pub fn LiveRef.markdown(r: LiveRef) -> str {
+    let label = r.label.replace("\n", " ").replace("\r", " ").replace("](", "] (")
+    "![${label}](${r.key()})"
+}

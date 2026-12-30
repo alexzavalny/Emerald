@@ -1,0 +1,76 @@
+/// Open notes.
+namespace emerald
+
+fn App.remember_folds(mut a: App) {
+    let path = a.prefs.current.clone()
+    if path.is_empty() || !a.prefs.tabs.contains(path) || a.idx.notes.is_empty() { return }
+    let folds = a.editor.doc.folds()
+    a.prefs.folded.retain { f => f.path != path }
+    if folds.is_empty() { return }
+    let blocks: Vec<Vec<u64>> = []
+    for f in folds { blocks.push([f.0, f.1]) }
+    a.prefs.folded.push(Folds { path, blocks })
+}
+
+fn App.active_tab(a: App) -> Option<u64> { a.prefs.tabs.find_index { p => p == a.prefs.current } }
+
+fn App.select_tab(mut a: App, i: u64) needs { std.sys.Fs } {
+    if i >= a.prefs.tabs.len() { return }
+    let path = a.prefs.tabs[i].clone()
+    let _ = a.open(path, true)
+}
+
+fn App.close_tab(mut a: App, i: u64) needs { std.sys.Fs } {
+    if i >= a.prefs.tabs.len() { return }
+    let path = a.prefs.tabs[i].clone()
+    if path == a.prefs.current {
+        if !a.save() { return }
+        a.remember_folds()
+    }
+    a.forget_tab(path)
+}
+
+/// Removes a tab, and opens its neighbor when it was active.
+fn App.forget_tab(mut a: App, path: str) needs { std.sys.Fs } {
+    let i = a.prefs.tabs.find_index { p => p == path } ?? return
+    let _ = (try a.prefs.tabs.remove(i)).ok()
+    let _ = a.unpark(path)
+    a.back.retain { p => p != path }
+    a.forward.retain { p => p != path }
+    if path != a.prefs.current { return }
+    a.clear_note()
+    a.prefs.closed_all = a.prefs.tabs.is_empty()
+    while !a.prefs.tabs.is_empty() {
+        let next = a.prefs.tabs[std.num.min(i, a.prefs.tabs.len() - 1)].clone()
+        if a.open(next, false) { return }
+        // This file may have been removed outside Emerald since the scan.
+        a.prefs.tabs.retain { p => p != next }
+        let _ = a.unpark(next)
+    }
+    a.connections()
+}
+
+fn App.tab_keys(mut a: App, mut g: Gui) -> bool needs { std.sys.Fs } {
+    if g.cmd('w') {
+        if a.leave_view() { return true }
+        if a.graph { a.toggle_graph() } else if a.active_tab() is .Some(i) { a.close_tab(i) }
+        return true
+    }
+    let current = a.active_tab() ?? return false
+    let n = a.prefs.tabs.len()
+    if g.key(.Tab, ui.Mods { ctrl: true, shift: true }) {
+        a.select_tab((current + n - 1) % n)
+        return true
+    }
+    if g.key(.Tab, ui.Mods { ctrl: true }) {
+        a.select_tab((current + 1) % n)
+        return true
+    }
+    for i in 0..9u32 {
+        if g.cmd('1' + i) {
+            a.select_tab(i.to_u64())
+            return true
+        }
+    }
+    false
+}

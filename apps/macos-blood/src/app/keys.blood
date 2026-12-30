@@ -1,0 +1,54 @@
+/// The keyboard shortcuts of the whole window.
+namespace emerald
+
+/// Whether a note shows as blocks or source, and not a graph, query or image.
+fn App.shows_note(a: App) -> bool { !a.graph && a.active_query.is_none() && a.active_image.is_none() && !a.prefs.current.is_empty() }
+
+fn App.shortcuts(mut a: App, mut g: Gui) needs { Mac, std.sys.Fs, std.sys.Clock } {
+    if a.dialog.is_some() || a.panel.is_some() || a.picker.is_some() { return }
+    if !(g.event is .Key { .. }) || a.tab_keys(mut g) { return }
+    let folds = ui.Mods { cmd: true, opt: true }
+    let shift = ui.Mods { cmd: true, shift: true }
+    let blocks = a.shows_note() && a.editor.source.is_none()
+    if blocks && g.key(letter('f'), folds) {
+        let at = a.editor.caret.block
+        a.editor.toggle_fold(at)
+    } else if g.cmd(',') {
+        a.panel = .Some(Panel.settings())
+    } else if g.key(letter('n'), shift) {
+        a.prompt(.Folder, "")
+    } else if g.cmd('n') {
+        a.prompt(.New, "")
+    } else if g.cmd('k') || g.cmd('p') || g.cmd('f') {
+        a.prompt(.Search, "")
+    } else if g.cmd('o') {
+        a.pick()
+    } else if g.cmd('s') {
+        let _ = a.save()
+    } else if g.cmd('[') {
+        a.history(false)
+    } else if g.cmd(']') {
+        a.history(true)
+    } else if g.cmd('d') {
+        a.favorite()
+    } else if g.cmd('g') {
+        a.toggle_graph()
+    } else if g.cmd('t') {
+        a.daily()
+    } else if g.cmd('r') {
+        if a.save() { a.refresh() }
+    } else if a.shows_note() && g.cmd('/') {
+        a.editor.toggle_source()
+        g.blur()
+    } else if blocks && g.key(.Right, folds) {
+        g.blur()
+        a.editor.zoom_at_caret()
+    } else if blocks && g.key(.Left, folds) {
+        a.editor.zoom_out()
+    } else if blocks && !a.edits_property(g) {
+        if g.key(letter('z'), shift) { a.editor.undo(true) } else if g.cmd('z') { a.editor.undo(false) }
+    }
+}
+
+/// Whether the caret is in a field with its own history.
+fn App.edits_property(a: App, g: Gui) -> bool { g.focus != 0 && a.editor.active.is_none() }

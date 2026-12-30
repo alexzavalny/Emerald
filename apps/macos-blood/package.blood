@@ -1,0 +1,21 @@
+/// Emerald for macOS, written in Blood.
+Package {
+    name: "emerald"
+    version: "0.1.0"
+    toolchain: "0.0.26"
+    entry: "emerald.main"
+    src: "src"
+    caps: [.Fs, .Process, .Env, .Stdio, .Clock, .Scheduler]
+    ffi: .Some { value: Ffi {
+        symbols: ["em_*"]
+        macos: Link { c_sources: ["mac/emerald.m"], c_flags: ["-fobjc-arc"], frameworks: ["AppKit", "Carbon", "CoreText", "ImageIO", "QuartzCore", "Security"] }
+    } }
+    deps: [
+        Dep { name: "image", source: .Blood }
+        Dep { name: "motion", source: .Blood }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
+        Dep { name: "yaml", source: .Blood }
+    ]
+}
