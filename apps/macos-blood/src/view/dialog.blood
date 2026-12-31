@@ -27,6 +27,7 @@ fn App.words(a: App, d: Dialog) -> Words {
             Words { heading: if image { "Move image to trash?" } else { "Move note to trash?" }, ok: "Move to trash", detail: "You can recover the file from the vault’s .trash folder." }
         }
         .Reload => Words { heading: "Discard local edits?", ok: "Reload", detail: "Reload the version on disk. Your unsaved edits will be lost." }
+        .Encrypt => Words { heading: "Encrypt note", ok: "Encrypt", detail: "A forgotten password cannot be recovered. The title and properties stay readable." }
         .Help => Words { heading: "Keyboard shortcuts", ok: "Done" }
         .About => Words { heading: "About Emerald", ok: "Done" }
     }
@@ -66,6 +67,7 @@ fn App.show_dialog(mut a: App, mut g: Gui, d: Dialog) needs { Mac, std.sys.Fs, s
                 y = g.paragraph(r.x, y, r.w, "Version ${info("CFBundleShortVersionString")}", font(18.0), g.c.text)
                 y = g.paragraph(r.x, y + 6.0, r.w, "Written in Blood ${info("BloodVersion")}", font(15.0), g.c.muted)
             }
+            .Encrypt => y = a.password_fields(mut g, r, y)
             .Delete | .Reload => y = g.paragraph(r.x, y, r.w, a.target, font(18.0), g.c.text)
             _ => {
                 let (bottom, chosen) = a.dialog_field(mut g, r, y, d)
@@ -91,6 +93,8 @@ fn App.show_dialog(mut a: App, mut g: Gui, d: Dialog) needs { Mac, std.sys.Fs, s
     if cancel || closes || (accept && a.submit()) {
         // Submitting can open another dialog in place of this one.
         if a.dialog == .Some(d) { a.dialog = .None }
+        a.password = ""
+        a.confirm = ""
         if !a.failed && (cancel || closes) { a.error = "" }
         g.blur()
         g.used = true

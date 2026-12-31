@@ -19,6 +19,15 @@ fn scalar(value: &Value) -> Option<String> {
     }
 }
 
+/// Starts the body of an encrypted note. The body decides, so a note stays locked even when
+/// `encrypted` is lost.
+pub const SECRET: &str = "emerald-secret:1:";
+
+/// The encrypted text of a secret note, in base64.
+pub fn secret_payload(text: &str) -> Option<&str> {
+    Properties::split(text).1.trim().strip_prefix(SECRET)
+}
+
 pub fn valid_key(key: &str) -> bool {
     !key.is_empty()
         && key

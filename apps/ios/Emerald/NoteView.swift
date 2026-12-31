@@ -45,6 +45,9 @@ struct NoteView: View {
     @State private var photo: PhotosPickerItem?
     @State private var choosingPhoto = false
     @State private var section: FocusSection?
+    @State private var password = ""
+    @State private var confirmation = ""
+    @State private var encrypting = false
 
     private var visibleText: Binding<String> {
         Binding(get: {
@@ -57,7 +60,9 @@ struct NoteView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if let draft {
+            if let draft, draft.isLocked {
+                lockScreen
+            } else if let draft {
                 if section != nil {
                     Button("Full note", systemImage: "chevron.left") { leaveSection() }
                         .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal)
@@ -90,6 +95,14 @@ struct NoteView: View {
                     }
             }.presentationDetents([.medium, .large])
         }
+        .alert("Encrypt note", isPresented: $encrypting) {
+            SecureField("Password", text: $password)
+            SecureField("Repeat password", text: $confirmation)
+            Button("Encrypt", action: encrypt)
+            Button("Cancel", role: .cancel) { password = ""; confirmation = "" }
+        } message: {
+            Text("A forgotten password cannot be recovered. The title and properties stay readable.")
+        }
         .photosPicker(isPresented: $choosingPhoto, selection: $photo, matching: .images)
         .task(id: photo) {
             guard let photo, let draft, let vault = library.vault else { return }
@@ -120,6 +133,8 @@ struct NoteView: View {
         .onDisappear(perform: save)
         .onChange(of: phase) {
             if phase != .active { save() }
+            // Also hides the text from the app switcher.
+            if phase == .background { lock() }
         }
         // Covers rescans and edits to the same note further up the stack.
         .onChange(of: library.revision) { Task { await reload() } }
@@ -130,7 +145,7 @@ struct NoteView: View {
             ToolbarItemGroup(placement: .topBarTrailing) {
                 if editing {
                     Button("Done") { editing = false }
-                } else {
+                } else if !draft.isLocked {
                     Button("Switch note", systemImage: "square.on.square") { show(.switcher) }
                         .keyboardShortcut("k")
                 }
@@ -139,17 +154,29 @@ struct NoteView: View {
                     Button(starred ? "Unfavorite" : "Favorite", systemImage: starred ? "star.fill" : "star") {
                         library.favorite(draft.path)
                     }.keyboardShortcut("d")
-                    if !source {
-                        Button("Outline & backlinks", systemImage: "list.bullet.indent") { show(.inspector) }
+                    if !draft.isLocked {
+                        if !source {
+                            Button("Outline & backlinks", systemImage: "list.bullet.indent") { show(.inspector) }
+                        }
+                        if section == nil {
+                            Button("Properties", systemImage: "slider.horizontal.3") { show(.properties) }
+                        }
+                        Button(source ? "Formatted text" : "Markdown source", systemImage: "chevron.left.forwardslash.chevron.right") {
+                            leaveSection()
+                            source.toggle()
+                        }.keyboardShortcut("/")
+                        ShareLink(item: draft.text)
+                        if draft.secret == nil {
+                            Button("Encrypt with password…", systemImage: "lock") { leaveSection(); encrypting = true }
+                        } else {
+                            Button("Lock", systemImage: "lock") { save(); lock() }
+                            Button("Remove password", systemImage: "lock.open") {
+                                leaveSection()
+                                self.draft?.removePassword()
+                                save()
+                            }
+                        }
                     }
-                    if section == nil {
-                        Button("Properties", systemImage: "slider.horizontal.3") { show(.properties) }
-                    }
-                    Button(source ? "Formatted text" : "Markdown source", systemImage: "chevron.left.forwardslash.chevron.right") {
-                        leaveSection()
-                        source.toggle()
-                    }.keyboardShortcut("/")
-                    ShareLink(item: draft.text)
                 }
             }
         }
@@ -322,6 +349,43 @@ struct NoteView: View {
         } else {
             library.message = "There is no note named “\(name)”."
         }
+    }
+
+    private var lockScreen: some View {
+        VStack(spacing: 16) {
+            Label("This note is encrypted", systemImage: "lock").font(.headline)
+            SecureField("Password", text: $password)
+                .textFieldStyle(.roundedBorder).submitLabel(.go).onSubmit(unlock)
+            Button("Unlock", action: unlock).buttonStyle(.borderedProminent).disabled(password.isEmpty)
+        }
+        .frame(maxWidth: 300, maxHeight: .infinity).padding()
+    }
+
+    private func unlock() {
+        defer { password = "" }
+        do { draft = try draft?.unlocked(password: password) } catch { library.message = reason(error) }
+    }
+
+    private func encrypt() {
+        defer { password = ""; confirmation = "" }
+        guard password == confirmation else {
+            library.message = "The passwords don’t match."
+            return
+        }
+        do {
+            try draft?.encrypt(password: password)
+            save()
+        } catch { library.message = reason(error) }
+    }
+
+    /// Forgets the text of a secret note. Edits that could not be saved stay open.
+    private func lock() {
+        guard let draft, draft.secret != nil, !draft.isEdited else { return }
+        editing = false
+        panel = nil
+        section = nil
+        tools.editor?.view.undoManager?.removeAllActions()
+        self.draft = Draft(path: draft.path, original: draft.original)
     }
 
     private func save() {

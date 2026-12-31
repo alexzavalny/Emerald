@@ -41,17 +41,27 @@ fn App.note_tools(mut a: App, mut g: Gui, r: ui.Rect, right: f32, cy: f32) needs
     let fav = emerald.core.contains_path(a.prefs.favorites, a.prefs.current)
     if g.tool(id("favorite"), right - 118.0, cy, if fav { "fav" } else { "star" }, "Toggle favorite  ⌘ D", if fav { g.c.gold } else { g.c.muted }).clicked { a.favorite() }
     let source = a.editor.source.is_some()
-    if g.tool(id("source button"), right - 81.0, cy, "code", "Toggle Markdown source  ⌘ /", if source { g.c.mint } else { g.c.muted }).clicked {
+    if g.tool(id("source button"), right - 81.0, cy, "code", "Toggle Markdown source  ⌘ /", if source { g.c.mint } else { g.c.muted }).clicked && !a.locked() {
         g.blur()
         a.editor.toggle_source()
     }
     let menu = id("note menu")
     if g.tool(id("note actions"), right - 44.0, cy, "more", "Note actions", g.c.body).clicked { g.toggle(menu, right - 60.0, cy + 18.0) }
     let items: Vec<Item> = [item("edit", "Rename or move"), item("copy", "Save a copy"), item("link", "Copy note link"), item("folder", "Show in Finder")]
-    if !source {
+    let locked = a.locked()
+    if !source && !locked {
         items.push(Item {})
         items.push(item("right", "Collapse all"))
         items.push(item("down", "Expand all"))
+    }
+    if !locked {
+        items.push(Item {})
+        if a.secret.is_some() {
+            items.push(item("lock", "Lock"))
+            items.push(item("unlock", "Remove password"))
+        } else {
+            items.push(item("encrypt", "Encrypt with password…"))
+        }
     }
     items.push(Item {})
     items.push(item("settings", "Settings…", "⌘ ,"))
@@ -62,6 +72,9 @@ fn App.note_tools(mut a: App, mut g: Gui, r: ui.Rect, right: f32, cy: f32) needs
             "copy" => a.prompt(.Copy, "")
             "link" => copy_text("[[${a.idx.link_name(a.prefs.current)}]]")
             "folder" => Mac.reveal(std.bytes.of_str("${a.prefs.root}/${a.prefs.current}"))
+            "lock" => a.lock()
+            "unlock" => a.remove_password()
+            "encrypt" => a.prompt(.Encrypt, "")
             "right" => a.editor.fold_all(true)
             "down" => a.editor.fold_all(false)
             "settings" => a.panel = .Some(Panel.settings())

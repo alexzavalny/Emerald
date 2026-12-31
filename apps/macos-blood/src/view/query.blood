@@ -60,8 +60,13 @@ fn App.write_cell(mut a: App, cell: Cell) needs { std.sys.Fs } fails { emerald.c
     a.drop_scan()
     a.idx.insert(cell.path, updated)
     if a.prefs.current == cell.path {
+        let text = updated.clone()
+        if a.secret.is_some() {
+            text = props.join(a.plain[emerald.core.Properties.split(a.plain).1..], crlf)
+            a.plain = text.clone()
+        }
         a.editor.doc.properties = props
-        if a.editor.source.is_some() { a.editor.source = .Some(updated.clone()) }
+        if a.editor.source.is_some() { a.editor.source = .Some(text) }
         a.original = updated
     } else {
         let _ = a.unpark(cell.path)

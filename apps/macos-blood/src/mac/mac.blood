@@ -21,6 +21,8 @@ pub shareable extern service Mac {
     fn picture(bytes: [u8], limit: u32, mut info: [u32]) -> i64 = "em_picture"
     fn dataless(path: [u8]) -> u32 = "em_dataless"
     fn http(url: [u8], headers: [u8], body: [u8], seconds: u32, mut size: u64) -> u32 = "em_http"
+    fn derive_key(password: [u8], salt: [u8], mut key: [u8]) -> i32 = "em_derive_key"
+    fn random(mut out: [u8]) -> i32 = "em_random"
     fn secret_exists(service: [u8], account: [u8]) -> i32 = "em_secret_exists"
     fn secret_get(service: [u8], account: [u8], mut size: u64) -> i32 = "em_secret_get"
     fn secret_set(service: [u8], account: [u8], value: [u8]) -> i32 = "em_secret_set"

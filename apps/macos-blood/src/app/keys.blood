@@ -9,7 +9,7 @@ fn App.shortcuts(mut a: App, mut g: Gui) needs { Mac, std.sys.Fs, std.sys.Clock 
     if !(g.event is .Key { .. }) || a.tab_keys(mut g) { return }
     let folds = ui.Mods { cmd: true, opt: true }
     let shift = ui.Mods { cmd: true, shift: true }
-    let blocks = a.shows_note() && a.editor.source.is_none()
+    let blocks = a.shows_note() && !a.locked() && a.editor.source.is_none()
     if blocks && g.key(letter('f'), folds) {
         let at = a.editor.caret.block
         a.editor.toggle_fold(at)
@@ -37,7 +37,7 @@ fn App.shortcuts(mut a: App, mut g: Gui) needs { Mac, std.sys.Fs, std.sys.Clock 
         a.daily()
     } else if g.cmd('r') {
         if a.save() { a.refresh() }
-    } else if a.shows_note() && g.cmd('/') {
+    } else if a.shows_note() && !a.locked() && g.cmd('/') {
         a.editor.toggle_source()
         g.blur()
     } else if blocks && g.key(.Right, folds) {

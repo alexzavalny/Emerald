@@ -2,6 +2,8 @@
 // Calls that produce bytes keep them for the calling thread. `em_take` hands them over.
 #import <AppKit/AppKit.h>
 #import <Carbon/Carbon.h>
+#import <CommonCrypto/CommonKeyDerivation.h>
+#import <CommonCrypto/CommonRandom.h>
 #import <CoreText/CoreText.h>
 #import <ImageIO/ImageIO.h>
 #import <QuartzCore/CAMetalLayer.h>
@@ -370,6 +372,15 @@ static NSMutableDictionary *secret(const uint8_t *service, size_t service_n, con
         (id)kSecAttrAccount : text(account, account_n),
     } mutableCopy];
 }
+
+/// The key of an encrypted note. Composed letters make the same password on every keyboard.
+int32_t em_derive_key(const uint8_t *password, size_t password_n, const uint8_t *salt, size_t salt_n, uint8_t *key, size_t key_n) {
+    NSData *typed = [text(password, password_n).precomposedStringWithCanonicalMapping dataUsingEncoding:NSUTF8StringEncoding];
+    if (!typed.length) return kCCParamError;
+    return CCKeyDerivationPBKDF(kCCPBKDF2, typed.bytes, typed.length, salt, salt_n, kCCPRFHmacAlgSHA256, 600000, key, key_n);
+}
+
+int32_t em_random(uint8_t *out, size_t n) { return CCRandomGenerateBytes(out, n); }
 
 /// Attributes are not protected, so this never shows the Keychain prompt.
 int32_t em_secret_exists(const uint8_t *service, size_t service_n, const uint8_t *account, size_t account_n) {

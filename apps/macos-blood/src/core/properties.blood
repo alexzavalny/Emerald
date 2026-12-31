@@ -47,6 +47,11 @@ fn is_text(doc: yaml.Doc, id: yaml.NodeId) -> bool {
     doc.scalar_style(id) != .Plain || (!doc.is_null(id) && doc.as_bool(id).is_none() && doc.as_f64(id).is_none())
 }
 
+/// Starts the body of an encrypted note. The body decides, so a note stays locked even when `encrypted` is lost.
+pub const SECRET: str = "emerald-secret:1:"
+
+pub fn is_secret(text: str) -> bool { std.text.trim_start_view(text[Properties.split(text).1..]).starts_with(SECRET) }
+
 pub fn valid_key(key: str) -> bool {
     if key.is_empty() || std.text.trim_view(key).len() != key.len() { return false }
     for c in key.chars() {

@@ -72,6 +72,20 @@ Click **+** beside **Queries** in the sidebar to save a table of notes. Choose a
 
 Each `.query` file contains JSON view settings. Right-click a query to rename it or move it to the trash. Removing a query leaves all its notes intact.
 
+## Secret notes
+
+Choose **… → Encrypt with password…** to encrypt an open note. Each note has its own password. From then on the file holds only encrypted text below its front matter, which gains `encrypted: true`.
+
+- **There is no way to recover a forgotten password.**
+- The file name and all properties stay readable, also in queries. Pictures and other files in `Assets` are not encrypted.
+- Opening the note asks for its password. On Mac it locks again when you open another note, close its tab, or choose **… → Lock**. On iPhone and iPad it locks when you go back or leave the app. On Mac it stays open while you use other apps.
+- Search, backlinks and the graph ignore the encrypted text. Links inside it are not updated when another note moves.
+- **… → Remove password** saves the note as plain Markdown again. To change the password, remove it and encrypt the note again.
+- Encrypting replaces the file, but cannot erase older copies in backups, sync history or `.trash`.
+- `emerald read` prints only the properties of a secret note, and `append` and `edit` refuse it.
+
+The body is one line, `emerald-secret:1:` followed by base64 of a 16-byte salt, a 12-byte nonce and the text sealed with AES-256-GCM. The key is PBKDF2-HMAC-SHA256 of the password with 600,000 rounds.
+
 ## Tables
 
 Click **Table** on an empty line or type `/table` and press **Enter**. The first header cell is ready for typing. Choose **Table** from a paragraph’s six-dot menu to insert a grid below it.

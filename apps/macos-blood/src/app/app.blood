@@ -25,7 +25,7 @@ pub struct Prefs {
 struct Folds { path: str, blocks: Vec<Vec<u64>> }
 
 @derive(Copy, Eq)
-pub enum Dialog { Search, New, Query, Folder, Rename, Delete, Copy, Reload, Help, About }
+pub enum Dialog { Search, New, Query, Folder, Rename, Delete, Copy, Reload, Help, About, Encrypt }
 
 pub struct App {
     pub prefs: Prefs,
@@ -42,7 +42,16 @@ pub struct App {
     backlinks: Vec<(str, str)> = [],
     pub editor: Editor,
     parked: Vec<(str, Editor)> = [],
+    /// The text of the file, encrypted for a secret note.
     original: str = "",
+    /// Set while a secret note is unlocked.
+    secret: Option<Secret> = .None,
+    /// The text of the file before encryption, while unlocked.
+    plain: str = "",
+    password: str = "",
+    confirm: str = "",
+    /// Whether the lock screen takes the focus on its next run.
+    ask: bool = false,
     words: u64 = 0,
     pub dirty: Option<f64> = .None,
     pub failed: bool = false,
@@ -215,7 +224,8 @@ fn App.load(mut a: App, path: str, body: str) {
     }
     if fresh { for f in a.prefs.folded { if f.path == path { editor.doc.restore_folds([(p[0], p[1]) for p in f.blocks if p.len() == 2]) } } }
     let previous = std.mem.replace(mut a.editor, editor)
-    if path != a.prefs.current && a.prefs.tabs.contains(a.prefs.current) {
+    // A secret note locks when it is left.
+    if path != a.prefs.current && a.secret.is_none() && a.prefs.tabs.contains(a.prefs.current) {
         previous.park()
         a.parked.push((a.prefs.current.clone(), previous))
     }
@@ -225,6 +235,10 @@ fn App.load(mut a: App, path: str, body: str) {
     }
     a.prefs.current = path.clone()
     a.original = body.clone()
+    a.secret = .None
+    a.plain = ""
+    a.password = ""
+    a.ask = a.locked()
     a.words = a.count_words()
     a.graph = false
     a.failed = false
@@ -236,29 +250,38 @@ fn App.clear_note(mut a: App) { a.load("", "") }
 /// Writes the open note. Returns false, with a message, when its file cannot be written.
 pub fn App.save(mut a: App) -> bool needs { std.sys.Fs } {
     if a.dirty.is_none() && !a.editor.changed { return true }
-    let content = a.editor.markdown()
-    if content != a.original {
-        let path = a.prefs.current.clone()
-        try {
-            emerald.core.replace(emerald.core.checked(a.prefs.root, path)?, std.bytes.of_str(content), .Some(a.original.clone()))?
-        } catch {
-            emerald.core.Fail { message, .. } => {
-                a.error = "Couldn't save. ${message}"
-                a.failed = true
-                return false
-            }
-        }
-        // A scan that started before this write can still hold the old file.
-        if !a.idx.notes.is_empty() { a.drop_scan() }
-        a.idx.insert(path, content)
-        a.words = a.count_words()
-        a.original = content
-        a.connections()
-    }
+    let text = a.editor.markdown()
+    // Encryption gives another result each time, so compare what was encrypted.
+    let same = text == if a.secret.is_some() { a.plain } else { a.original }
+    if !same && !a.write(text) { return false }
     if a.failed { a.error = "" }
     a.failed = false
     a.dirty = .None
     a.editor.changed = false
+    true
+}
+
+/// Puts `text` in the file of the open note, encrypted while the note has a secret.
+fn App.write(mut a: App, text: str) -> bool needs { std.sys.Fs } {
+    let path = a.prefs.current.clone()
+    let content = try {
+        let sealed = a.seal(text)?
+        emerald.core.replace(emerald.core.checked(a.prefs.root, path)?, std.bytes.of_str(sealed), .Some(a.original.clone()))?
+        sealed
+    } catch {
+        emerald.core.Fail { message, .. } => {
+            a.error = "Couldn't save. ${message}"
+            a.failed = true
+            return false
+        }
+    }
+    // A scan that started before this write can still hold the old file.
+    if !a.idx.notes.is_empty() { a.drop_scan() }
+    a.idx.insert(path, content)
+    a.words = a.count_words()
+    a.original = content
+    if a.secret.is_some() { a.plain = text.clone() }
+    a.connections()
     true
 }
 
@@ -470,7 +493,9 @@ pub fn App.rescue(mut a: App) needs { std.sys.Fs, std.sys.Clock } {
     if a.save() { return }
     let name = "${local_time("Recovered-%Y%m%d-%H%M%S")}-${std.sys.Clock.now() % 1000000000}.md"
     let _ = (try std.sys.Fs.make_dir_all(a.config)).is_ok()
-    let _ = (try emerald.core.create(a.config, name, std.bytes.of_str(a.editor.markdown()))).is_ok()
+    // Never falls back to plain text for a secret note.
+    let content = (try a.contents()).ok() ?? return
+    let _ = (try emerald.core.create(a.config, name, std.bytes.of_str(content))).is_ok()
 }
 
 test "settings of the first Mac app still load" {

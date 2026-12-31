@@ -6,7 +6,8 @@ fn App.remember_folds(mut a: App) {
     if path.is_empty() || !a.prefs.tabs.contains(path) || a.idx.notes.is_empty() { return }
     let folds = a.editor.doc.folds()
     a.prefs.folded.retain { f => f.path != path }
-    if folds.is_empty() { return }
+    // They would keep hashes of the text.
+    if folds.is_empty() || a.secret.is_some() { return }
     let blocks: Vec<Vec<u64>> = []
     for f in folds { blocks.push([f.0, f.1]) }
     a.prefs.folded.push(Folds { path, blocks })

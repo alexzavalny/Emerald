@@ -13,18 +13,51 @@ struct Draft {
     var original: String
     /// Uses plain line breaks, also when the file has Windows ones.
     var text: String
+    /// Set while an encrypted note is unlocked.
+    private(set) var secret: Secret?
+    /// `original` before encryption.
+    private let plain: String
+    /// Set when the password was added or removed, which also has to be saved.
+    private var resealed = false
+    let isLocked: Bool
 
     init(path: String, original: String) {
-        self.path = path
-        self.original = original
-        text = Self.usesCRLF(original) ? original.replacingOccurrences(of: "\r\n", with: "\n") : original
+        self.init(path: path, original: original, plain: original, secret: nil)
     }
 
-    /// The text as it goes into the file.
-    var contents: String {
-        Self.usesCRLF(original) ? text.replacingOccurrences(of: "\n", with: "\r\n") : text
+    init(path: String, original: String, plain: String, secret: Secret?) {
+        self.path = path
+        self.original = original
+        self.plain = plain
+        self.secret = secret
+        isLocked = secret == nil && secretPayload(text: original) != nil
+        text = Self.usesCRLF(plain) ? plain.replacingOccurrences(of: "\r\n", with: "\n") : plain
     }
-    var isEdited: Bool { contents != original }
+
+    /// The whole text with the line breaks of the file.
+    var contents: String {
+        Self.usesCRLF(plain) ? text.replacingOccurrences(of: "\n", with: "\r\n") : text
+    }
+    var isEdited: Bool { resealed || contents != plain }
+
+    func unlocked(password: String) throws -> Draft {
+        let (secret, plain) = try Secret.open(original, password: password)
+        return Draft(path: path, original: original, plain: plain, secret: secret)
+    }
+
+    mutating func encrypt(password: String) throws {
+        guard fields(text: text) != nil else {
+            throw SecretError("This note has complex properties. Simplify them in Markdown source first.")
+        }
+        secret = try Secret(password: password)
+        resealed = true
+    }
+
+    mutating func removePassword() {
+        secret = nil
+        text = editField(text: text, key: "encrypted", value: nil) ?? text
+        resealed = true
+    }
 
     private static func usesCRLF(_ text: String) -> Bool {
         text.contains("\r\n") && !text.replacingOccurrences(of: "\r\n", with: "").contains("\n")
@@ -211,13 +244,15 @@ final class Library {
     func save(_ draft: Draft) -> Draft {
         guard draft.isEdited, let vault else { return draft }
         do {
-            let path = try vault.save(path: draft.path, original: draft.original, text: draft.contents)
+            let plain = draft.contents
+            let file = try draft.secret?.seal(plain) ?? plain
+            let path = try vault.save(path: draft.path, original: draft.original, text: file)
             unsaved[draft.path] = nil
             revision += 1
             if path != draft.path {
                 message = "This note was changed somewhere else. Your version is saved as “\(path)”."
             }
-            return Draft(path: path, original: draft.contents)
+            return Draft(path: path, original: file, plain: plain, secret: draft.secret)
         } catch {
             unsaved[draft.path] = draft
             message = "Could not save. Your text is kept while Emerald stays open. \(reason(error))"

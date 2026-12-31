@@ -136,10 +136,12 @@ pub fn Index.insert(mut idx: Index, path: str, text: str) {
         idx.names.push_entry(std.text.lower(title(path)), path.clone())
         idx.add_folders(path)
     }
+    let parts = Properties.split(text)
     let note = Note {
         path: path.clone(),
-        properties: Properties.split(text).0,
-        search: SearchText.new(path, text),
+        properties: parts.0.clone(),
+        // Random letters would match short searches.
+        search: SearchText.new(path, if is_secret(text) { text[..parts.1].clone() } else { text.clone() }),
         links: find_links(text),
         text: text.clone(),
     }

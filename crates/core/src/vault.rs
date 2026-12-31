@@ -343,11 +343,18 @@ impl Index {
                 }
             }
         }
+        let (properties, body) = crate::properties::Properties::split(&text);
+        // Random letters would match short searches.
+        let readable = if crate::properties::secret_payload(&text).is_some() {
+            &text[..text.len() - body.len()]
+        } else {
+            &text
+        };
         self.notes.insert(
             path.into(),
             Entry {
-                properties: crate::properties::Properties::split(&text).0,
-                search: crate::search::SearchText::new(path, &text),
+                properties,
+                search: crate::search::SearchText::new(path, readable),
                 text,
                 links,
             },

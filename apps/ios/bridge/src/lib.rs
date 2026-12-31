@@ -1,7 +1,7 @@
 use emerald_core::{
     block::{self, Block, Kind},
     inline::{self, Style},
-    properties::Properties,
+    properties::{self, Properties},
     vault::{self, Index, folder, title},
 };
 use std::{
@@ -354,6 +354,33 @@ pub fn edit_field(text: String, key: String, value: Option<String>) -> Option<St
     Some(props.join(body, false))
 }
 
+#[uniffi::export]
+pub fn secret_payload(text: String) -> Option<String> {
+    properties::secret_payload(&text).map(Into::into)
+}
+
+#[uniffi::export]
+pub fn note_body(text: String) -> String {
+    Properties::split(&text).1.into()
+}
+
+/// The properties of `text` above another body.
+#[uniffi::export]
+pub fn replace_body(text: String, body: String) -> String {
+    Properties::split(&text)
+        .0
+        .join(&body, text.contains("\r\n"))
+}
+
+/// Marks a note as encrypted and puts the encrypted text in place of its body.
+#[uniffi::export]
+pub fn seal_note(text: String, payload: String) -> String {
+    let crlf = text.contains("\r\n");
+    let mut props = Properties::split(&text).0;
+    props.set("encrypted", Some("true"), crlf);
+    props.join(&format!("{}{payload}", properties::SECRET), crlf)
+}
+
 #[derive(uniffi::Record)]
 pub struct QueryResult {
     pub columns: Vec<String>,
@@ -482,6 +509,9 @@ impl Vault {
     pub fn summary(&self, path: String) -> Option<String> {
         let index = self.index();
         let entry = index.notes.get(&path)?;
+        if properties::secret_payload(&entry.text).is_some() {
+            return Some("Encrypted".into());
+        }
         Some(
             Properties::split(&entry.text)
                 .1
@@ -636,6 +666,35 @@ mod tests {
                 .unwrap()
                 .next()
                 .is_some()
+        );
+    }
+
+    #[test]
+    fn secret_notes_keep_their_text_out_of_the_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let v = open(dir.path());
+        let note = v.create("".into(), "A".into()).unwrap();
+        let plain = "---\nstatus: Draft\n---\nZebra\n";
+        let file = seal_note(plain.into(), "QUJDzebra".into());
+        assert_eq!(
+            file,
+            "---\nstatus: Draft\nencrypted: true\n---\nemerald-secret:1:QUJDzebra"
+        );
+        v.save(note.clone(), String::new(), file.clone()).unwrap();
+        assert!(v.search("zebra".into()).is_empty());
+        assert_eq!(v.search("draft".into()).len(), 1);
+        assert_eq!(v.summary(note).unwrap(), "Encrypted");
+        // Other editors may add blank lines around the body.
+        let spaced = file.replace("emerald-", "\nemerald-") + "\n";
+        assert_eq!(secret_payload(spaced).unwrap(), "QUJDzebra");
+        assert_eq!(secret_payload(plain.into()), None);
+        assert_eq!(
+            replace_body(file, note_body(plain.into())),
+            "---\nstatus: Draft\nencrypted: true\n---\nZebra\n"
+        );
+        assert_eq!(
+            seal_note("a\r\nb".into(), "QQ==".into()),
+            "---\r\nencrypted: true\r\n---\r\nemerald-secret:1:QQ=="
         );
     }
 

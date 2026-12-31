@@ -6,6 +6,8 @@ fn App.prompt(mut a: App, kind: Dialog, initial: str) {
     a.dialog = .Some(kind)
     a.first = true
     a.choice = 0
+    a.password = ""
+    a.confirm = ""
     a.target = if (kind == .Rename || kind == .Delete) && !initial.is_empty() {
         initial.clone()
     } else if kind == .New || kind == .Folder {
@@ -19,7 +21,7 @@ fn App.prompt(mut a: App, kind: Dialog, initial: str) {
         .Rename => if a.target_dir { emerald.core.file_name(a.target).to_owned() } else { base }
         .Copy => "${base} copy"
         .New | .Folder => emerald.core.file_name(initial).to_owned()
-        .Search | .Query | .Delete | .Reload | .Help | .About => initial.clone()
+        .Search | .Query | .Delete | .Reload | .Help | .About | .Encrypt => initial.clone()
     }
     if !a.failed { a.error = "" }
     if kind == .Search { a.results = a.idx.search(a.query) }
@@ -34,7 +36,7 @@ fn file_path(name: str, ext: str) -> str fails { emerald.core.Fail } {
 }
 
 /// Does what the open dialog asks. Returns whether the dialog can close.
-fn App.submit(mut a: App) -> bool needs { std.sys.Fs, std.sys.Clock } {
+fn App.submit(mut a: App) -> bool needs { Mac, std.sys.Fs, std.sys.Clock } {
     let kind = a.dialog ?? return true
     if kind == .Help || kind == .About { return true }
     if kind != .Copy && kind != .Reload && !a.save() { return false }
@@ -80,7 +82,7 @@ fn App.reload_note(mut a: App) -> bool needs { std.sys.Fs } {
     true
 }
 
-fn App.carry_out(mut a: App, kind: Dialog) needs { std.sys.Fs, std.sys.Clock } fails { emerald.core.Fail } {
+fn App.carry_out(mut a: App, kind: Dialog) needs { Mac, std.sys.Fs, std.sys.Clock } fails { emerald.core.Fail } {
     let name = a.query.trim()
     if (kind == .New || kind == .Folder) && !a.target.is_empty() { name = "${a.target}/${name}" }
     match kind {
@@ -94,9 +96,10 @@ fn App.carry_out(mut a: App, kind: Dialog) needs { std.sys.Fs, std.sys.Clock } f
             a.move_item(.Some(to))?
         }
         .Delete => a.move_item(.None)?
+        .Encrypt => a.encrypt()?
         .Search | .New | .Copy | .Reload | .Help | .About => {
             let path = emerald.core.note_path(name)?
-            let content = if kind == .Copy { a.editor.markdown() } else { "" }
+            let content = if kind == .Copy { a.contents()? } else { "" }
             emerald.core.create(a.prefs.root, path, std.bytes.of_str(content))?
             if kind == .Copy {
                 a.failed = false

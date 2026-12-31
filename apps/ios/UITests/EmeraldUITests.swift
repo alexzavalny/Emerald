@@ -33,6 +33,38 @@ final class EmeraldUITests: XCTestCase {
         XCTAssertEqual(editor.value as? String, "--- \"\(word)\"")
     }
 
+    func testSecretNote() {
+        let app = XCUIApplication()
+        app.launch()
+        app.buttons["New note"].tap()
+        app.alerts.textFields.firstMatch.typeText("Secret \(Int(Date().timeIntervalSince1970))")
+        app.alerts.buttons["Create"].tap()
+        let editor = app.textViews["Note text"]
+        XCTAssertTrue(editor.waitForExistence(timeout: 5))
+        editor.typeText("Zebra")
+        app.buttons["Done"].tap()
+        app.buttons["Note options"].tap()
+        app.buttons["Encrypt with password…"].tap()
+        let fields = app.alerts.secureTextFields
+        XCTAssertTrue(fields.firstMatch.waitForExistence(timeout: 5))
+        fields.element(boundBy: 0).tap()
+        fields.element(boundBy: 0).typeText("one")
+        fields.element(boundBy: 1).tap()
+        fields.element(boundBy: 1).typeText("one")
+        app.alerts.buttons["Encrypt"].tap()
+        XCTAssertTrue(editor.waitForExistence(timeout: 5))
+        app.buttons["Note options"].tap()
+        app.buttons["Lock"].tap()
+        let password = app.secureTextFields["Password"]
+        XCTAssertTrue(password.waitForExistence(timeout: 5))
+        XCTAssertFalse(editor.exists)
+        password.tap()
+        password.typeText("one")
+        app.buttons["Unlock"].tap()
+        XCTAssertTrue(editor.waitForExistence(timeout: 5))
+        XCTAssertEqual(editor.value as? String, "---\nencrypted: true\n---\nZebra")
+    }
+
     func testFolderAndWritingTools() {
         let app = XCUIApplication()
         app.launch()

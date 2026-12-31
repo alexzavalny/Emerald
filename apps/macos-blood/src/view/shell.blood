@@ -75,6 +75,10 @@ fn App.layout(mut a: App, mut g: Gui) needs { Mac, std.sys.Fs, std.sys.Clock } {
         g.redo = true
         return
     }
+    if a.locked() {
+        a.lock_screen(mut g, r)
+        return
+    }
     if a.editor.jump.is_some() && a.editor.source.is_some() { a.editor.toggle_source() }
     // The note takes its final width at once, so text wraps once instead of on every frame.
     if details { room -= side_w + 1.0 }
@@ -145,6 +149,8 @@ fn App.status(a: App, mut g: Gui, r: ui.Rect) needs { Mac } {
     let n = a.editor.doc.blocks.len()
     let info = if a.graph {
         "${a.idx.notes.len()} notes     •     Scroll to zoom, drag to pan"
+    } else if a.locked() {
+        "Encrypted"
     } else if a.editor.source.is_some() {
         "${words}      ·      Markdown source"
     } else {

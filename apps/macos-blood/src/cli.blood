@@ -8,7 +8,7 @@ Usage: emerald [--vault DIR] COMMAND
 
   list [FOLDER]           Print note paths
   search WORDS...         Print matching notes as PATH<tab>PREVIEW, best first (up to 50)
-  read NOTE               Print a note's Markdown
+  read NOTE               Print a note's Markdown. An encrypted note gives only its properties
   links NOTE              Print links from (->) and to (<-) a note
   create NOTE [TEXT]      Create a note. Fails if it exists
   append NOTE TEXT        Add text on a new line at the end
@@ -108,8 +108,10 @@ fn command(root: str, idx: emerald.core.Index, args: Vec<str>) -> str needs { st
     let path = find(idx, args[1])?
     let note = idx.note(path) ?? fail wrong("No note named \"${path}\".")
     let old = note.text.clone()
+    let secret = emerald.core.is_secret(old)
+    if secret && (args[0] == "append" || args[0] == "edit") { fail wrong("${path} is encrypted. Unlock it in the app to edit it") }
     match args[0].clone() {
-        "read" => return old
+        "read" => return if secret { old[..emerald.core.Properties.split(old).1].clone() } else { old }
         "links" => return links(idx, path, [l.0.clone() for l in note.links])
         "trash" => {
             emerald.core.move_file(root, path, .None, false)?
@@ -222,5 +224,17 @@ test "edits keep Windows line endings" {
         assert run(["append", "A", "three\nfour"], "") == "A.md\n"
         assert run(["edit", "A", "two\nthree", "2\n3"], "") == "A.md\n"
         assert std.sys.Fs.read_text("/v/A.md")? == "one\r\n2\r\n3\r\nfour"
+    }
+}
+
+test "an encrypted note keeps its body" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/v")?
+        std.sys.Fs.write("/v/A.md", b"---\nencrypted: true\n---\nemerald-secret:1:AAAA".to_vec())?
+        assert run(["read", "A"], "") == "---\nencrypted: true\n---\n"
+        assert(run(["append", "A", "x"], "").starts_with("! "))
+        assert(run(["edit", "A", "AAAA", "x"], "").starts_with("! "))
+        assert run(["set", "A", "status", "Done"], "") == "A.md\n"
+        assert std.sys.Fs.read_text("/v/A.md")? == "---\nencrypted: true\nstatus: \"Done\"\n---\nemerald-secret:1:AAAA"
     }
 }
